@@ -17,6 +17,8 @@ defmodule Genswarms.CLI.SwarmRegistry do
         - stopped_at: timestamp (nullable)
   """
 
+  require Logger
+
   @db_path ".genswarms/swarms.db"
   @events_dir ".genswarms/events"
   @max_ir_seed_bytes 16_777_216
@@ -144,15 +146,15 @@ defmodule Genswarms.CLI.SwarmRegistry do
     ensure_db_exists()
     {:ok, db} = open_db()
 
-    {:ok, stmt} =
-      Exqlite.Sqlite3.prepare(db, """
+    exec_stmt(
+      db,
+      """
         INSERT INTO tasks (swarm, agent, task, status, created_at)
         VALUES (?, ?, ?, 'pending', datetime('now', 'subsec'))
-      """)
+      """,
+      [swarm_name, to_string(agent_name), task]
+    )
 
-    Exqlite.Sqlite3.bind(stmt, [swarm_name, to_string(agent_name), task])
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
     Exqlite.Sqlite3.close(db)
     :ok
   end
@@ -186,15 +188,15 @@ defmodule Genswarms.CLI.SwarmRegistry do
     ensure_db_exists()
     {:ok, db} = open_db()
 
-    {:ok, stmt} =
-      Exqlite.Sqlite3.prepare(db, """
+    exec_stmt(
+      db,
+      """
         UPDATE tasks SET status = 'processed', processed_at = datetime('now', 'subsec')
         WHERE id = ?
-      """)
+      """,
+      [task_id]
+    )
 
-    Exqlite.Sqlite3.bind(stmt, [task_id])
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
     Exqlite.Sqlite3.close(db)
     :ok
   end
@@ -216,6 +218,10 @@ defmodule Genswarms.CLI.SwarmRegistry do
 
       :done ->
         Enum.reverse(acc)
+
+      {:error, reason} ->
+        Logger.warning("SwarmRegistry failed reading task rows: #{inspect(reason)}")
+        Enum.reverse(acc)
     end
   end
 
@@ -227,15 +233,15 @@ defmodule Genswarms.CLI.SwarmRegistry do
     log_path = Path.join(events_dir(), "#{name}.log")
     {:ok, db} = open_db()
 
-    {:ok, stmt} =
-      Exqlite.Sqlite3.prepare(db, """
+    exec_stmt(
+      db,
+      """
         INSERT OR REPLACE INTO swarms (name, status, pid, config_path, log_path, started_at, stopped_at)
         VALUES (?, 'running', ?, ?, ?, datetime('now'), NULL)
-      """)
+      """,
+      [name, pid, config_path, log_path]
+    )
 
-    Exqlite.Sqlite3.bind(stmt, [name, pid, config_path, log_path])
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
     Exqlite.Sqlite3.close(db)
     {:ok, log_path}
   end
@@ -246,55 +252,34 @@ defmodule Genswarms.CLI.SwarmRegistry do
   def mark_stopped(name) do
     {:ok, db} = open_db()
 
-    {:ok, stmt} =
-      Exqlite.Sqlite3.prepare(db, """
+    exec_stmt(
+      db,
+      """
         UPDATE swarms SET status = 'stopped', stopped_at = datetime('now'), pid = NULL
         WHERE name = ?
-      """)
+      """,
+      [name]
+    )
 
-    Exqlite.Sqlite3.bind(stmt, [name])
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
     Exqlite.Sqlite3.close(db)
     :ok
   end
 
   @doc """
   Deletes a swarm and all its data from the registry.
-  This removes the swarm entry, all events, and all pending tasks.
+  This removes the swarm entry, all events, pending tasks, overlays, IR seeds,
+  and daemon commands.
   """
   def delete_swarm(name) do
     ensure_db_exists()
     {:ok, db} = open_db()
 
-    # Delete from swarms table
-    {:ok, stmt1} = Exqlite.Sqlite3.prepare(db, "DELETE FROM swarms WHERE name = ?")
-    Exqlite.Sqlite3.bind(stmt1, [name])
-    Exqlite.Sqlite3.step(db, stmt1)
-    Exqlite.Sqlite3.release(db, stmt1)
-
-    # Delete events for this swarm
-    {:ok, stmt2} = Exqlite.Sqlite3.prepare(db, "DELETE FROM events WHERE swarm = ?")
-    Exqlite.Sqlite3.bind(stmt2, [name])
-    Exqlite.Sqlite3.step(db, stmt2)
-    Exqlite.Sqlite3.release(db, stmt2)
-
-    # Delete pending tasks for this swarm
-    {:ok, stmt3} = Exqlite.Sqlite3.prepare(db, "DELETE FROM tasks WHERE swarm = ?")
-    Exqlite.Sqlite3.bind(stmt3, [name])
-    Exqlite.Sqlite3.step(db, stmt3)
-    Exqlite.Sqlite3.release(db, stmt3)
-
-    # Delete overlay events for this swarm
-    {:ok, stmt4} = Exqlite.Sqlite3.prepare(db, "DELETE FROM swarm_overlays WHERE swarm = ?")
-    Exqlite.Sqlite3.bind(stmt4, [name])
-    Exqlite.Sqlite3.step(db, stmt4)
-    Exqlite.Sqlite3.release(db, stmt4)
-
-    {:ok, seed_stmt} = Exqlite.Sqlite3.prepare(db, "DELETE FROM swarm_ir_seeds WHERE swarm = ?")
-    Exqlite.Sqlite3.bind(seed_stmt, [name])
-    Exqlite.Sqlite3.step(db, seed_stmt)
-    Exqlite.Sqlite3.release(db, seed_stmt)
+    exec_stmt(db, "DELETE FROM swarms WHERE name = ?", [name])
+    exec_stmt(db, "DELETE FROM events WHERE swarm = ?", [name])
+    exec_stmt(db, "DELETE FROM tasks WHERE swarm = ?", [name])
+    exec_stmt(db, "DELETE FROM swarm_overlays WHERE swarm = ?", [name])
+    exec_stmt(db, "DELETE FROM swarm_ir_seeds WHERE swarm = ?", [name])
+    exec_stmt(db, "DELETE FROM swarm_commands WHERE swarm = ?", [name])
 
     Exqlite.Sqlite3.close(db)
     :ok
@@ -303,17 +288,49 @@ defmodule Genswarms.CLI.SwarmRegistry do
   @doc """
   Deletes all files associated with a swarm.
   This includes log files and swarm data directories.
+
+  Rejects invalid names or path traversal attempts (e.g. `..`, `/`) and verifies
+  that resolved paths remain strictly inside the expected base directories.
   """
+  @spec delete_swarm_files(String.t()) :: :ok | {:error, :invalid_swarm_name}
   def delete_swarm_files(name) do
-    # Delete .genswarms/logs/<name>.log
-    log_file = Path.join([File.cwd!(), ".genswarms", "logs", "#{name}.log"])
-    if File.exists?(log_file), do: File.rm(log_file)
+    if valid_swarm_dir_name?(name) do
+      logs_base = Path.expand(Path.join([File.cwd!(), ".genswarms", "logs"]))
+      log_file = Path.expand("#{name}.log", logs_base)
 
-    # Delete ~/.subzeroclaw/swarms/<name>/
-    swarm_dir = Path.join([System.user_home!(), ".subzeroclaw", "swarms", name])
-    if File.exists?(swarm_dir), do: File.rm_rf(swarm_dir)
+      swarms_base =
+        Application.get_env(
+          :genswarms,
+          :swarm_data_dir,
+          Path.join([System.user_home!(), ".subzeroclaw", "swarms"])
+        )
+        |> Path.expand()
 
-    :ok
+      swarm_dir = Path.expand(name, swarms_base)
+
+      if contained_in?(log_file, logs_base) and contained_in?(swarm_dir, swarms_base) do
+        if File.exists?(log_file), do: File.rm(log_file)
+        if File.exists?(swarm_dir), do: File.rm_rf(swarm_dir)
+        :ok
+      else
+        {:error, :invalid_swarm_name}
+      end
+    else
+      {:error, :invalid_swarm_name}
+    end
+  end
+
+  defp valid_swarm_dir_name?(name) when is_binary(name) do
+    name != "" and
+      name not in [".", ".."] and
+      not String.contains?(name, ["/", "\\", "\0"]) and
+      Path.basename(name) == name
+  end
+
+  defp valid_swarm_dir_name?(_), do: false
+
+  defp contained_in?(candidate, base) do
+    String.starts_with?(candidate, base <> "/")
   end
 
   @doc """
@@ -336,15 +353,15 @@ defmodule Genswarms.CLI.SwarmRegistry do
   def mark_crashed(name) do
     {:ok, db} = open_db()
 
-    {:ok, stmt} =
-      Exqlite.Sqlite3.prepare(db, """
+    exec_stmt(
+      db,
+      """
         UPDATE swarms SET status = 'crashed', stopped_at = datetime('now')
         WHERE name = ?
-      """)
+      """,
+      [name]
+    )
 
-    Exqlite.Sqlite3.bind(stmt, [name])
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
     Exqlite.Sqlite3.close(db)
     :ok
   end
@@ -380,6 +397,13 @@ defmodule Genswarms.CLI.SwarmRegistry do
            }}
 
         :done ->
+          {:error, :not_found}
+
+        {:error, reason} ->
+          Logger.warning(
+            "SwarmRegistry failed reading swarm #{inspect(name)}: #{inspect(reason)}"
+          )
+
           {:error, :not_found}
       end
 
@@ -427,24 +451,23 @@ defmodule Genswarms.CLI.SwarmRegistry do
     agent = Keyword.get(opts, :agent)
     metadata = Keyword.get(opts, :metadata, %{})
 
-    {:ok, stmt} =
-      Exqlite.Sqlite3.prepare(db, """
+    exec_stmt(
+      db,
+      """
         INSERT INTO events (timestamp, level, category, swarm, agent, event_type, message, metadata)
         VALUES (datetime('now', 'subsec'), ?, ?, ?, ?, ?, ?, ?)
-      """)
+      """,
+      [
+        to_string(level),
+        to_string(category),
+        swarm,
+        if(agent, do: to_string(agent), else: nil),
+        to_string(event_type),
+        message,
+        Jason.encode!(metadata)
+      ]
+    )
 
-    Exqlite.Sqlite3.bind(stmt, [
-      to_string(level),
-      to_string(category),
-      swarm,
-      if(agent, do: to_string(agent), else: nil),
-      to_string(event_type),
-      message,
-      Jason.encode!(metadata)
-    ])
-
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
     Exqlite.Sqlite3.close(db)
     :ok
   end
@@ -477,24 +500,22 @@ defmodule Genswarms.CLI.SwarmRegistry do
   end
 
   defp insert_event(db, event) do
-    {:ok, stmt} =
-      Exqlite.Sqlite3.prepare(db, """
+    exec_stmt(
+      db,
+      """
         INSERT INTO events (timestamp, level, category, swarm, agent, event_type, message, metadata)
         VALUES (datetime('now', 'subsec'), ?, ?, ?, ?, ?, ?, ?)
-      """)
-
-    Exqlite.Sqlite3.bind(stmt, [
-      to_string(event.level),
-      to_string(event.category),
-      event[:swarm],
-      if(event[:agent], do: to_string(event[:agent]), else: nil),
-      to_string(event.event_type),
-      event.message,
-      Jason.encode!(event[:metadata] || %{})
-    ])
-
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
+      """,
+      [
+        to_string(event.level),
+        to_string(event.category),
+        event[:swarm],
+        if(event[:agent], do: to_string(event[:agent]), else: nil),
+        to_string(event.event_type),
+        event.message,
+        Jason.encode!(event[:metadata] || %{})
+      ]
+    )
   end
 
   @doc """
@@ -603,15 +624,14 @@ defmodule Genswarms.CLI.SwarmRegistry do
     ensure_db_exists()
     {:ok, db} = open_db()
 
-    {:ok, stmt} =
-      Exqlite.Sqlite3.prepare(db, """
+    exec_stmt(
+      db,
+      """
         INSERT INTO swarm_commands (swarm, op, payload, status, created_at)
         VALUES (?, ?, ?, 'pending', datetime('now', 'subsec'))
-      """)
-
-    Exqlite.Sqlite3.bind(stmt, [swarm_name, to_string(op), encoded])
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
+      """,
+      [swarm_name, to_string(op), encoded]
+    )
 
     {:ok, [[id]]} = Exqlite.Sqlite3.fetch_all(db, last_insert_rowid_stmt(db))
     Exqlite.Sqlite3.close(db)
@@ -650,16 +670,16 @@ defmodule Genswarms.CLI.SwarmRegistry do
     ensure_db_exists()
     {:ok, db} = open_db()
 
-    {:ok, stmt} =
-      Exqlite.Sqlite3.prepare(db, """
+    exec_stmt(
+      db,
+      """
         UPDATE swarm_commands
         SET status = 'done', result = ?, processed_at = datetime('now', 'subsec')
         WHERE id = ?
-      """)
+      """,
+      [encoded, command_id]
+    )
 
-    Exqlite.Sqlite3.bind(stmt, [encoded, command_id])
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
     Exqlite.Sqlite3.close(db)
     :ok
   end
@@ -687,6 +707,13 @@ defmodule Genswarms.CLI.SwarmRegistry do
 
         :done ->
           nil
+
+        {:error, reason} ->
+          Logger.warning(
+            "SwarmRegistry failed reading command result #{inspect(command_id)}: #{inspect(reason)}"
+          )
+
+          nil
       end
 
     Exqlite.Sqlite3.release(db, stmt)
@@ -702,6 +729,10 @@ defmodule Genswarms.CLI.SwarmRegistry do
         collect_command_rows(db, stmt, [row | acc])
 
       :done ->
+        Enum.reverse(acc)
+
+      {:error, reason} ->
+        Logger.warning("SwarmRegistry failed reading command rows: #{inspect(reason)}")
         Enum.reverse(acc)
     end
   end
@@ -867,10 +898,7 @@ defmodule Genswarms.CLI.SwarmRegistry do
     ensure_db_exists()
     {:ok, db} = open_db()
 
-    {:ok, stmt} = Exqlite.Sqlite3.prepare(db, "DELETE FROM swarm_overlays WHERE swarm = ?")
-    Exqlite.Sqlite3.bind(stmt, [swarm_name])
-    Exqlite.Sqlite3.step(db, stmt)
-    Exqlite.Sqlite3.release(db, stmt)
+    exec_stmt(db, "DELETE FROM swarm_overlays WHERE swarm = ?", [swarm_name])
     Exqlite.Sqlite3.close(db)
     :ok
   end
@@ -882,6 +910,10 @@ defmodule Genswarms.CLI.SwarmRegistry do
         collect_overlay_rows(db, stmt, [{String.to_atom(op), payload} | acc])
 
       :done ->
+        Enum.reverse(acc)
+
+      {:error, reason} ->
+        Logger.warning("SwarmRegistry failed reading overlay rows: #{inspect(reason)}")
         Enum.reverse(acc)
     end
   end
@@ -1003,6 +1035,10 @@ defmodule Genswarms.CLI.SwarmRegistry do
 
       :done ->
         Enum.reverse(acc)
+
+      {:error, reason} ->
+        Logger.warning("SwarmRegistry failed reading swarm rows: #{inspect(reason)}")
+        Enum.reverse(acc)
     end
   end
 
@@ -1025,7 +1061,50 @@ defmodule Genswarms.CLI.SwarmRegistry do
 
       :done ->
         Enum.reverse(acc)
+
+      {:error, reason} ->
+        Logger.warning("SwarmRegistry failed reading event rows: #{inspect(reason)}")
+        Enum.reverse(acc)
     end
+  end
+
+  defp exec_stmt(db, sql, params) do
+    case Exqlite.Sqlite3.prepare(db, sql) do
+      {:ok, stmt} ->
+        try do
+          with :ok <- Exqlite.Sqlite3.bind(stmt, params),
+               :done <- Exqlite.Sqlite3.step(db, stmt) do
+            :ok
+          else
+            {:error, reason} ->
+              Logger.warning(
+                "SwarmRegistry SQLite error (#{sql_summary(sql)}): #{inspect(reason)}"
+              )
+
+              {:error, reason}
+
+            other ->
+              Logger.warning(
+                "SwarmRegistry unexpected SQLite step result (#{sql_summary(sql)}): #{inspect(other)}"
+              )
+
+              {:error, other}
+          end
+        after
+          Exqlite.Sqlite3.release(db, stmt)
+        end
+
+      {:error, reason} ->
+        Logger.warning(
+          "SwarmRegistry SQLite prepare error (#{sql_summary(sql)}): #{inspect(reason)}"
+        )
+
+        {:error, reason}
+    end
+  end
+
+  defp sql_summary(sql) do
+    sql |> String.trim() |> String.split(~r/\s+/, parts: 4) |> Enum.take(3) |> Enum.join(" ")
   end
 
   defp build_where_clauses(opts) do

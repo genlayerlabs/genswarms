@@ -112,7 +112,10 @@ defmodule GenswarmsWeb.SwarmController do
     # Try in-process SwarmManager first, fall back to SQLite registry for daemon swarms
     result =
       try do
-        SwarmManager.status(name)
+        case SwarmManager.status(name) do
+          {:error, :not_found} -> get_daemon_swarm_status(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           get_daemon_swarm_status(name)
@@ -184,7 +187,10 @@ defmodule GenswarmsWeb.SwarmController do
 
     result =
       try do
-        SwarmManager.stop(name)
+        case SwarmManager.stop(name) do
+          {:error, :not_found} -> stop_daemon_swarm(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           # Daemon swarm - stop containers directly
@@ -217,11 +223,14 @@ defmodule GenswarmsWeb.SwarmController do
   def pause(conn, %{"name" => name}) do
     result =
       try do
-        SwarmManager.pause(name)
+        case SwarmManager.pause(name) do
+          {:error, :not_found} -> pause_daemon_swarm(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           # Daemon swarm - pause containers directly
-          pause_containers(name)
+          pause_daemon_swarm(name)
       end
 
     case result do
@@ -248,11 +257,14 @@ defmodule GenswarmsWeb.SwarmController do
   def resume(conn, %{"name" => name}) do
     result =
       try do
-        SwarmManager.resume(name)
+        case SwarmManager.resume(name) do
+          {:error, :not_found} -> resume_daemon_swarm(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           # Daemon swarm - resume containers directly
-          resume_containers(name)
+          resume_daemon_swarm(name)
       end
 
     case result do
@@ -331,7 +343,10 @@ defmodule GenswarmsWeb.SwarmController do
     else
       # Stop the swarm
       try do
-        SwarmManager.stop(name)
+        case SwarmManager.stop(name) do
+          {:error, :not_found} -> stop_daemon_swarm(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           stop_daemon_swarm(name)
@@ -876,6 +891,20 @@ defmodule GenswarmsWeb.SwarmController do
   defp docker_cmd(args), do: OciCli.cmd("docker", args)
   defp apple_container_cmd(args), do: OciCli.cmd("container", args)
 
+  defp pause_daemon_swarm(name) do
+    case SwarmRegistry.get_swarm(name) do
+      {:ok, _swarm} -> pause_containers(name)
+      {:error, :not_found} -> {:error, :not_found}
+    end
+  end
+
+  defp resume_daemon_swarm(name) do
+    case SwarmRegistry.get_swarm(name) do
+      {:ok, _swarm} -> resume_containers(name)
+      {:error, :not_found} -> {:error, :not_found}
+    end
+  end
+
   defp pause_containers(swarm_name) do
     case DockerBackend.swarm_containers(swarm_name, :running) do
       {:ok, containers} ->
@@ -938,6 +967,10 @@ defmodule GenswarmsWeb.SwarmController do
   end
 
   defp format_backend_type(:local), do: "local"
+  defp format_backend_type(:mock), do: "mock"
+  defp format_backend_type({:mock, _}), do: "mock"
+  defp format_backend_type(:bwrap), do: "bwrap"
+  defp format_backend_type({:bwrap, _}), do: "bwrap"
   defp format_backend_type(:apple_container), do: "apple_container"
   defp format_backend_type({:apple_container, _}), do: "apple_container"
   defp format_backend_type({:apple_container, _, _}), do: "apple_container"

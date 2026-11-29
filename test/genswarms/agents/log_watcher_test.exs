@@ -210,4 +210,55 @@ defmodule Genswarms.Agents.LogWatcherTest do
     assert_receive {:recorded, :lw_agent, "broadcast"}, 1_000
     assert_uninterned(name)
   end
+
+  test "reads log files incrementally and handles truncation without crashing", %{dir: dir} do
+    {swarm, _workspace} = start_swarm(dir)
+    pid = watcher(dir, swarm_name: swarm)
+    log = Path.join(dir, "incremental.txt")
+
+    first_entry =
+      "[2026-10-07 10:00:00] RES: <<SWARM_MSG:TO=lw_recorder:START>>first<<SWARM_MSG:END>>\n"
+
+    File.write!(log, first_entry)
+    poll(pid)
+    assert_receive {:recorded, :lw_agent, "first"}, 1_000
+    first_size = File.stat!(log).size
+    assert :sys.get_state(pid).last_positions[log] == first_size
+
+    # Append a second entry; only the new bytes should be routed (not "first" again)
+    second_entry =
+      "[2026-10-07 10:00:01] RES: <<SWARM_MSG:TO=lw_recorder:START>>second<<SWARM_MSG:END>>\n"
+
+    File.write!(log, second_entry, [:append])
+    poll(pid)
+    assert_receive {:recorded, :lw_agent, "second"}, 1_000
+    refute_receive {:recorded, :lw_agent, "first"}, 100
+    assert :sys.get_state(pid).last_positions[log] == File.stat!(log).size
+
+    # Truncate the file to empty; watcher must survive and reset offset to 0
+    File.write!(log, "")
+    poll(pid)
+    assert Process.alive?(pid)
+    assert :sys.get_state(pid).last_positions[log] == 0
+
+    # Write a shorter entry after truncation; watcher should read it from offset 0
+    after_empty =
+      "[2026-10-07 10:00:02] RES: <<SWARM_MSG:TO=lw_recorder:START>>after_empty<<SWARM_MSG:END>>\n"
+
+    File.write!(log, after_empty)
+    poll(pid)
+    assert_receive {:recorded, :lw_agent, "after_empty"}, 1_000
+    assert :sys.get_state(pid).last_positions[log] == byte_size(after_empty)
+
+    # Truncate directly to a smaller non-empty file (in-place rotation)
+    shorter =
+      "[2026-10-07 10:00:03] RES: <<SWARM_MSG:TO=lw_recorder:START>>hi<<SWARM_MSG:END>>\n"
+
+    assert byte_size(shorter) < byte_size(after_empty)
+    File.write!(log, shorter)
+    poll(pid)
+    assert Process.alive?(pid)
+    assert_receive {:recorded, :lw_agent, "hi"}, 1_000
+    assert :sys.get_state(pid).last_positions[log] == byte_size(shorter)
+  end
 end
