@@ -163,22 +163,25 @@ defmodule Mix.Tasks.Genswarms.Start do
   defp start_daemon(config_path) do
     Output.info("Starting swarm daemon...")
 
-    # Build command to run swarm in background
-    cmd = build_daemon_command(config_path)
     log_dir = Path.join(File.cwd!(), ".genswarms/logs")
     File.mkdir_p!(log_dir)
 
     # Extract swarm name from config for log file
     swarm_name = extract_swarm_name(config_path) || "swarm"
-    log_file = Path.join(log_dir, "#{swarm_name}.log")
+    safe_log_name = sanitize_log_filename(swarm_name)
+    log_file = Path.join(log_dir, "#{safe_log_name}.log")
+
+    # Build command without shell-interpolating config_path or log_file
+    {sh, args} = build_daemon_exec(config_path, log_file)
 
     # Spawn daemon
     port =
-      Port.open({:spawn, cmd}, [
+      Port.open({:spawn_executable, sh}, [
         :binary,
         :exit_status,
         :use_stdio,
         :stderr_to_stdout,
+        {:args, args},
         {:cd, File.cwd!()}
       ])
 
@@ -210,13 +213,33 @@ defmodule Mix.Tasks.Genswarms.Start do
     end
   end
 
-  defp build_daemon_command(config_path) do
-    swarm_name = extract_swarm_name(config_path) || "swarm"
-    log_file = ".genswarms/logs/#{swarm_name}.log"
+  @doc false
+  def build_daemon_exec(config_path, log_file) do
+    sh = System.find_executable("sh") || "/bin/sh"
 
-    # Run mix swarm start --foreground in background, capture PID
-    ~s(sh -c 'nohup mix genswarms.start.daemon "#{config_path}" > #{log_file} 2>&1 & echo $!')
+    # Pass config_path and log_file as positional arguments ($1, $2) so the
+    # shell never interprets metacharacters inside either path.
+    args = [
+      "-c",
+      ~S(nohup mix genswarms.start.daemon "$1" > "$2" 2>&1 & echo $!),
+      "--",
+      config_path,
+      log_file
+    ]
+
+    {sh, args}
   end
+
+  defp sanitize_log_filename(name) when is_binary(name) do
+    case Regex.replace(~r/[^a-zA-Z0-9._-]/, name, "_") do
+      "" -> "swarm"
+      "." -> "swarm"
+      ".." -> "swarm"
+      cleaned -> cleaned
+    end
+  end
+
+  defp sanitize_log_filename(_), do: "swarm"
 
   defp extract_swarm_name(config_path) do
     try do

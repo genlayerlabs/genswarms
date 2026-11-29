@@ -29,6 +29,9 @@ defmodule Genswarms.Agents.AgentServer do
   # until this timeout.
   @default_awaiting_timeout_ms 90_000
 
+  # Maximum history entries to keep in memory (matches Inbox and Router.message_log).
+  @max_history 1000
+
   defstruct [
     :name,
     :swarm_name,
@@ -759,7 +762,8 @@ defmodule Genswarms.Agents.AgentServer do
                 "[#{state.swarm_name}/#{state.name}] Task queued in Inbox (#{if state.awaiting_reply, do: "awaiting reply", else: "turn in progress"})"
               )
 
-              {:reply, :ok, %{state | inbox: new_inbox, history: [history_entry | state.history]}}
+              {:reply, :ok,
+               %{state | inbox: new_inbox, history: prepend_history(state.history, history_entry)}}
 
             {:error, :inbox_full} ->
               Logger.warning(
@@ -786,7 +790,7 @@ defmodule Genswarms.Agents.AgentServer do
               {:reply, :ok,
                %{
                  started_state
-                 | history: [history_entry | started_state.history],
+                 | history: prepend_history(started_state.history, history_entry),
                    last_activity: DateTime.utc_now()
                }}
 
@@ -968,7 +972,7 @@ defmodule Genswarms.Agents.AgentServer do
 
     case Inbox.push(state.inbox, %{from: from, content: content, received_at: DateTime.utc_now()}) do
       {:ok, new_inbox} ->
-        new_history = [history_entry | state.history]
+        new_history = prepend_history(state.history, history_entry)
 
         # Write to file-inbox (parallel delivery for bwrap agents)
         seq = state.file_inbox_seq + 1
@@ -1222,7 +1226,7 @@ defmodule Genswarms.Agents.AgentServer do
       | buffer: "",
         state: :idle,
         message_count: state.message_count + length(messages),
-        history: history_entries ++ state.history,
+        history: prepend_history(state.history, history_entries),
         last_activity: DateTime.utc_now(),
         turn_sends: MapSet.union(state.turn_sends, new_marks),
         turn_timer_ref: nil,
@@ -1848,4 +1852,14 @@ defmodule Genswarms.Agents.AgentServer do
   # Cancel a pending awaiting-reply timer if one exists.
   defp cancel_awaiting_timer(nil), do: :ok
   defp cancel_awaiting_timer(ref), do: Process.cancel_timer(ref)
+
+  defp prepend_history(history, []), do: history
+
+  defp prepend_history(history, entries) when is_list(entries) do
+    Enum.take(entries ++ history, @max_history)
+  end
+
+  defp prepend_history(history, entry) do
+    Enum.take([entry | history], @max_history)
+  end
 end

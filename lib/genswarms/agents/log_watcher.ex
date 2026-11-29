@@ -97,10 +97,8 @@ defmodule Genswarms.Agents.LogWatcher do
 
     case File.stat(file_path) do
       {:ok, %{size: size}} when size > last_pos ->
-        case File.read(file_path) do
-          {:ok, content} ->
-            new_content = binary_part(content, last_pos, size - last_pos)
-
+        case read_from(file_path, last_pos, size - last_pos) do
+          {:ok, new_content} ->
             # Parse and log conversation entries
             log_conversation_entries(new_content, state)
 
@@ -114,14 +112,45 @@ defmodule Genswarms.Agents.LogWatcher do
             # unbounded per-agent memory leak (audit finding 32). Just route.
             Enum.each(messages, fn msg -> route_message(msg, state) end)
 
-            %{state | last_positions: Map.put(state.last_positions, file_path, size)}
+            new_pos = last_pos + byte_size(new_content)
+            %{state | last_positions: Map.put(state.last_positions, file_path, new_pos)}
+
+          :eof ->
+            # File was truncated between stat and pread; reset offset so the
+            # next poll reads from the beginning.
+            %{state | last_positions: Map.put(state.last_positions, file_path, 0)}
 
           {:error, _} ->
             state
         end
 
+      {:ok, %{size: size}} when size < last_pos ->
+        # File was truncated or rotated in place; reset offset to 0 and read
+        # any content already written from the start of the new file.
+        reset_state = %{state | last_positions: Map.put(state.last_positions, file_path, 0)}
+
+        if size > 0 do
+          process_log_file(file_path, reset_state)
+        else
+          reset_state
+        end
+
       _ ->
         state
+    end
+  end
+
+  defp read_from(file_path, offset, length) do
+    case :file.open(file_path, [:read, :raw, :binary]) do
+      {:ok, fd} ->
+        try do
+          :file.pread(fd, offset, length)
+        after
+          :file.close(fd)
+        end
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 
