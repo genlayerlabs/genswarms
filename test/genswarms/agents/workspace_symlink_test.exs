@@ -136,6 +136,21 @@ defmodule Genswarms.Agents.WorkspaceSymlinkTest do
     assert File.ls!(outside) == []
   end
 
+  test "rm_regular never deletes through a linked dir", %{ws: ws, outside: outside} do
+    host = Path.join(outside, "x.json")
+    File.write!(host, "host")
+    File.ln_s!(outside, Path.join(ws, ".outbox"))
+
+    assert {:error, _} = Genswarms.Agents.WorkspaceFS.rm_regular(ws, ".outbox/x.json")
+    assert File.exists?(host)
+
+    File.rm!(Path.join(ws, ".outbox"))
+    File.mkdir_p!(Path.join(ws, ".outbox"))
+    File.write!(Path.join(ws, ".outbox/x.json"), "mine")
+    assert :ok = Genswarms.Agents.WorkspaceFS.rm_regular(ws, ".outbox/x.json")
+    refute File.exists?(Path.join(ws, ".outbox/x.json"))
+  end
+
   test ".curlrc left as a link is replaced, not written through", %{ws: ws, outside: outside} do
     victim = Path.join(outside, "victim")
     File.write!(victim, "host")

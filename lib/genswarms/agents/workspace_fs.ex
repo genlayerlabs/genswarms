@@ -12,9 +12,12 @@ defmodule Genswarms.Agents.WorkspaceFS do
 
   `root` itself is trusted: it is host-chosen and is the sandbox's mount point.
 
-  ponytail: no openat/O_NOFOLLOW in the BEAM, so a parent directory swapped
-  between our check and the next syscall (a µs window) is not caught. Closing
-  that fully needs host-owned control dirs bound in as their own mounts.
+  Deletes run in a shell anchored (cwd) on the checked dir, so they cannot be
+  redirected. ponytail: no openat/O_NOFOLLOW in the BEAM, so for writes and
+  reads a parent dir swapped between our check and the next syscall (a µs
+  window) is not caught: a write can then leave an empty randomly-named file
+  elsewhere, a read can see a same-named file elsewhere. Closing that fully
+  needs host-owned control dirs bound in as their own mounts.
   """
 
   @doc "Atomically write `data` to `root/rel` without following agent links."
@@ -100,18 +103,27 @@ defmodule Genswarms.Agents.WorkspaceFS do
     end
   end
 
+  # The shell `cd`s into the dir, checks it really is `<root>/<dir>` (not a
+  # link), then unlinks relative to its cwd: a swap after the check cannot
+  # redirect the delete. Constant script; untrusted values are argv only.
+  @rm_script ~S"""
+  cd -P -- "$1" && r=$(pwd -P) && cd -P -- "$2" && [ "$(pwd -P)" = "$r/$2" ] &&
+  [ -f "$3" ] && [ ! -L "$3" ] && exec rm -f -- "$3"
+  """
+
   @doc "Remove `root/rel` if it is a regular file in a real directory."
   @spec rm_regular(String.t(), String.t()) :: :ok | {:error, term()}
   def rm_regular(root, rel) do
     with {:ok, parts} <- split(rel),
-         {dirs, [name]} = Enum.split(parts, -1),
-         {:ok, dir} <- walk(root, dirs, false),
-         path = Path.join(dir, name),
-         {:ok, %File.Stat{type: :regular}} <- File.lstat(path) do
-      File.rm(path)
+         {dirs, [name]} when dirs != [] <- Enum.split(parts, -1) do
+      args = ["-c", @rm_script, "sh", Path.expand(root), Path.join(dirs), name]
+
+      case System.cmd("/bin/sh", args, stderr_to_stdout: true) do
+        {_, 0} -> :ok
+        _ -> {:error, :not_removed}
+      end
     else
-      {:ok, %File.Stat{}} -> {:error, :not_regular}
-      error -> error
+      _ -> {:error, :invalid_path}
     end
   end
 

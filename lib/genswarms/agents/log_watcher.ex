@@ -380,11 +380,11 @@ defmodule Genswarms.Agents.LogWatcher do
   defp process_outbox_file(workspace, filename, state) do
     rel = Path.join(".outbox", filename)
 
+    # Each branch deletes after dispatch (a crash re-sends, never loses).
+    rm = fn -> WorkspaceFS.rm_regular(workspace, rel) end
+
     case WorkspaceFS.read_regular(Path.join(Path.expand(workspace), rel)) do
       {:ok, content} ->
-        # Consumed once read, whatever it holds (every branch dropped it).
-        WorkspaceFS.rm_regular(workspace, rel)
-
         case Jason.decode(content) do
           # Synchronous ask (swarm-msg ask): carries a reply_to correlation id.
           # Routed via Router.ask so the object's reply is written to the
@@ -414,6 +414,7 @@ defmodule Genswarms.Agents.LogWatcher do
               )
             end
 
+            rm.()
             :ok
 
           {:ok, %{"to" => to, "content" => msg}} when is_binary(to) and is_binary(msg) ->
@@ -429,6 +430,7 @@ defmodule Genswarms.Agents.LogWatcher do
                   :ok
               end
 
+            rm.()
             result
 
           {:ok, %{"broadcast" => true, "content" => msg}} when is_binary(msg) ->
@@ -437,6 +439,7 @@ defmodule Genswarms.Agents.LogWatcher do
             # so it counts as an explicit send for auto-delivery suppression
             # (the :__broadcast__ wildcard the AgentServer checks).
             Router.broadcast(state.swarm_name, state.agent_name, msg)
+            rm.()
             {:routed, :__broadcast__}
 
           _ ->
@@ -444,6 +447,7 @@ defmodule Genswarms.Agents.LogWatcher do
               "[#{state.swarm_name}/#{state.agent_name}] Invalid outbox file: #{filename}"
             )
 
+            rm.()
             :ok
         end
 
