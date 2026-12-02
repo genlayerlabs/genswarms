@@ -118,7 +118,11 @@ defmodule Genswarms.Agents.WorkspaceFS do
          {dirs, [name]} when dirs != [] <- Enum.split(parts, -1) do
       args = ["-c", @rm_script, "sh", Path.expand(root), Path.join(dirs), name]
 
-      case System.cmd("/bin/sh", args, stderr_to_stdout: true) do
+      # Fixed absolute PATH: an inherited relative entry ("." etc.) would
+      # resolve `rm` inside the agent's dir after the `cd`.
+      env = [{"PATH", "/run/current-system/sw/bin:/usr/bin:/bin"}]
+
+      case System.cmd("/bin/sh", args, env: env, stderr_to_stdout: true) do
         {_, 0} -> :ok
         _ -> {:error, :not_removed}
       end

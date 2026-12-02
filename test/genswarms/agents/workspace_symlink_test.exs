@@ -151,6 +151,23 @@ defmodule Genswarms.Agents.WorkspaceSymlinkTest do
     refute File.exists?(Path.join(ws, ".outbox/x.json"))
   end
 
+  test "rm_regular never runs an agent-planted rm via a relative PATH", %{ws: ws} do
+    outbox = Path.join(ws, ".outbox")
+    File.mkdir_p!(outbox)
+    File.write!(Path.join(outbox, "x.json"), "mine")
+    fake = Path.join(outbox, "rm")
+    File.write!(fake, "#!/bin/sh\ntouch \"$(dirname \"$0\")/pwned\"\n")
+    File.chmod!(fake, 0o755)
+
+    path = System.get_env("PATH")
+    System.put_env("PATH", ".:" <> path)
+    on_exit(fn -> System.put_env("PATH", path) end)
+
+    Genswarms.Agents.WorkspaceFS.rm_regular(ws, ".outbox/x.json")
+    refute File.exists?(Path.join(outbox, "pwned"))
+    refute File.exists?(Path.join(outbox, "x.json"))
+  end
+
   test ".curlrc left as a link is replaced, not written through", %{ws: ws, outside: outside} do
     victim = Path.join(outside, "victim")
     File.write!(victim, "host")
