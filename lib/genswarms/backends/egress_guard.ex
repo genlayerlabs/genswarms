@@ -272,7 +272,8 @@ defmodule Genswarms.Backends.EgressGuard do
          {:ok, {host, port}} <- endpoint_target(endpoint) do
       socket_path = host_socket_path(workspace)
       File.rm(socket_path)
-      File.write!(Path.join(workspace, ".curlrc"), curlrc_content())
+      # A reused workspace may hold a link left by the last run.
+      write_curlrc!(workspace, curlrc_content())
 
       {socat, args} = socat_command(socket_path, host, port)
 
@@ -321,7 +322,7 @@ defmodule Genswarms.Backends.EgressGuard do
       sidecar = docker_sidecar_name(container_name)
 
       # Route the agent's curl through the shared-volume socket.
-      File.write!(Path.join(workspace, ".curlrc"), curlrc_content(@docker_sandbox_socket))
+      write_curlrc!(workspace, curlrc_content(@docker_sandbox_socket))
 
       # Fresh sidecar + volume (clear any leftovers from a previous run).
       System.cmd("docker", ["rm", "-f", sidecar], stderr_to_stdout: true)
@@ -410,5 +411,9 @@ defmodule Genswarms.Backends.EgressGuard do
     ]
 
     Enum.find(paths, &File.exists?/1) || System.find_executable(name)
+  end
+
+  defp write_curlrc!(workspace, content) do
+    :ok = Genswarms.Agents.WorkspaceFS.write(workspace, ".curlrc", content)
   end
 end

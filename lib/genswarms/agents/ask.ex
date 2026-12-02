@@ -34,6 +34,8 @@ defmodule Genswarms.Agents.Ask do
 
   require Logger
 
+  alias Genswarms.Agents.WorkspaceFS
+
   @replies_subdir ".inbox/replies"
 
   # Correlation ids come from inside the agent sandbox, and they become file
@@ -170,16 +172,13 @@ defmodule Genswarms.Agents.Ask do
         {:error, :invalid_correlation_id}
 
       true ->
-        dir = Path.join(Path.expand(workspace), @replies_subdir)
-        final = Path.join(dir, corr <> ".json")
-        tmp = Path.join(dir, ".tmp_" <> corr)
+        # The agent owns this tree; WorkspaceFS never follows its links.
+        rel = Path.join(@replies_subdir, corr <> ".json")
 
-        with :ok <- File.mkdir_p(dir),
-             :ok <- File.write(tmp, Jason.encode!(envelope)),
-             :ok <- File.rename(tmp, final) do
-          prune_stale(dir)
-          :ok
-        else
+        case WorkspaceFS.write(workspace, rel, Jason.encode!(envelope)) do
+          :ok ->
+            :ok
+
           {:error, reason} = error ->
             Logger.warning("ask: failed to write reply #{corr}: #{inspect(reason)}")
             error
@@ -187,36 +186,8 @@ defmodule Genswarms.Agents.Ask do
     end
   end
 
-  # Replies that landed after their asker's timeout are never read — sweep
-  # anything older than an hour so the directory doesn't creep on chatty
-  # agents with flaky objects. Best-effort by design.
-  @stale_after_seconds 3_600
-  defp prune_stale(dir) do
-    cutoff = System.os_time(:second) - @stale_after_seconds
-
-    case File.ls(dir) do
-      {:ok, files} ->
-        for f <- files,
-            path = Path.join(dir, f),
-            match?({:ok, %{mtime: mtime}} when mtime < cutoff, stat_seconds(path)) do
-          File.rm(path)
-        end
-
-        :ok
-
-      _ ->
-        :ok
-    end
-  rescue
-    _ -> :ok
-  end
-
-  defp stat_seconds(path) do
-    case File.stat(path, time: :posix) do
-      {:ok, stat} -> {:ok, %{mtime: stat.mtime}}
-      other -> other
-    end
-  end
+  # ponytail: no stale-reply sweep. Deleting by path in an agent-owned dir
+  # can be raced onto host files; late replies go with the workspace.
 
   # An object's "error" value may be a bare string ("not_allowed") or a map
   # ({"code": "...", "message": "...", "type": "permanent"} — string or atom

@@ -6,7 +6,7 @@ defmodule Genswarms.Agents.LogWatcher do
   use GenServer
   require Logger
 
-  alias Genswarms.Agents.Ask
+  alias Genswarms.Agents.{Ask, WorkspaceFS}
   alias Genswarms.Routing.Router
   alias Genswarms.Observability.LogStore
 
@@ -95,8 +95,9 @@ defmodule Genswarms.Agents.LogWatcher do
   defp process_log_file(file_path, state) do
     last_pos = Map.get(state.last_positions, file_path, 0)
 
-    case File.stat(file_path) do
-      {:ok, %{size: size}} when size > last_pos ->
+    # The sandbox can write the logs dir: only ever read real regular files.
+    case File.lstat(file_path) do
+      {:ok, %{type: :regular, size: size}} when size > last_pos ->
         case read_from(file_path, last_pos, size - last_pos) do
           {:ok, new_content} ->
             # Parse and log conversation entries
@@ -124,7 +125,7 @@ defmodule Genswarms.Agents.LogWatcher do
             state
         end
 
-      {:ok, %{size: size}} when size < last_pos ->
+      {:ok, %{type: :regular, size: size}} when size < last_pos ->
         # File was truncated or rotated in place; reset offset to 0 and read
         # any content already written from the start of the new file.
         reset_state = %{state | last_positions: Map.put(state.last_positions, file_path, 0)}
@@ -141,8 +142,8 @@ defmodule Genswarms.Agents.LogWatcher do
   end
 
   defp read_from(file_path, offset, length) do
-    case :file.open(file_path, [:read, :raw, :binary]) do
-      {:ok, fd} ->
+    case WorkspaceFS.open_regular(file_path) do
+      {:ok, fd, _info} ->
         try do
           :file.pread(fd, offset, length)
         after
@@ -344,31 +345,30 @@ defmodule Genswarms.Agents.LogWatcher do
     workspace = Map.get(state, :workspace)
 
     if workspace do
-      outbox_dir = Path.join(Path.expand(workspace), ".outbox")
-      do_drain_outbox(outbox_dir, state)
+      do_drain_outbox(workspace, state)
     else
       {[], state}
     end
   end
 
-  defp do_drain_outbox(outbox_dir, state) do
-    case File.ls(outbox_dir) do
-      {:ok, files} ->
-        targets =
-          files
-          |> Enum.filter(&String.ends_with?(&1, ".json"))
-          |> Enum.sort()
-          |> Enum.flat_map(fn filename ->
-            case process_outbox_file(Path.join(outbox_dir, filename), state) do
-              {:routed, target} -> [target]
-              _ -> []
-            end
-          end)
+  # The agent owns .outbox: never list, read or delete through its links.
+  defp do_drain_outbox(workspace, state) do
+    with {:ok, outbox_dir} <- WorkspaceFS.dir(workspace, ".outbox"),
+         {:ok, files} <- File.ls(outbox_dir) do
+      targets =
+        files
+        |> Enum.filter(&String.ends_with?(&1, ".json"))
+        |> Enum.sort()
+        |> Enum.flat_map(fn filename ->
+          case process_outbox_file(workspace, filename, state) do
+            {:routed, target} -> [target]
+            _ -> []
+          end
+        end)
 
-        {targets, state}
-
-      {:error, _} ->
-        {[], state}
+      {targets, state}
+    else
+      _ -> {[], state}
     end
   end
 
@@ -377,9 +377,14 @@ defmodule Genswarms.Agents.LogWatcher do
   # just completed; :ok otherwise. Binary guards on to/content/corr: these
   # values come from inside the agent sandbox, and a non-binary would
   # otherwise crash the Router (String.slice on a map) or mint garbage atoms.
-  defp process_outbox_file(file_path, state) do
-    case File.read(file_path) do
+  defp process_outbox_file(workspace, filename, state) do
+    rel = Path.join(".outbox", filename)
+
+    case WorkspaceFS.read_regular(Path.join(Path.expand(workspace), rel)) do
       {:ok, content} ->
+        # Consumed once read, whatever it holds (every branch dropped it).
+        WorkspaceFS.rm_regular(workspace, rel)
+
         case Jason.decode(content) do
           # Synchronous ask (swarm-msg ask): carries a reply_to correlation id.
           # Routed via Router.ask so the object's reply is written to the
@@ -409,7 +414,6 @@ defmodule Genswarms.Agents.LogWatcher do
               )
             end
 
-            File.rm(file_path)
             :ok
 
           {:ok, %{"to" => to, "content" => msg}} when is_binary(to) and is_binary(msg) ->
@@ -425,7 +429,6 @@ defmodule Genswarms.Agents.LogWatcher do
                   :ok
               end
 
-            File.rm(file_path)
             result
 
           {:ok, %{"broadcast" => true, "content" => msg}} when is_binary(msg) ->
@@ -434,15 +437,13 @@ defmodule Genswarms.Agents.LogWatcher do
             # so it counts as an explicit send for auto-delivery suppression
             # (the :__broadcast__ wildcard the AgentServer checks).
             Router.broadcast(state.swarm_name, state.agent_name, msg)
-            File.rm(file_path)
             {:routed, :__broadcast__}
 
           _ ->
             Logger.warning(
-              "[#{state.swarm_name}/#{state.agent_name}] Invalid outbox file: #{Path.basename(file_path)}"
+              "[#{state.swarm_name}/#{state.agent_name}] Invalid outbox file: #{filename}"
             )
 
-            File.rm(file_path)
             :ok
         end
 

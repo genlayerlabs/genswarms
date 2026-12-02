@@ -13,7 +13,7 @@ defmodule Genswarms.Agents.AgentServer do
   use GenServer
   require Logger
 
-  alias Genswarms.Agents.{AgentProtocol, Ask, Inbox}
+  alias Genswarms.Agents.{AgentProtocol, Ask, Inbox, WorkspaceFS}
   alias Genswarms.Observability.LogStore
   alias Genswarms.Config.SwarmConfig
   alias Genswarms.Objects.ObjectServer
@@ -905,9 +905,11 @@ defmodule Genswarms.Agents.AgentServer do
           |> Enum.filter(&String.ends_with?(&1, ".txt"))
           |> Enum.sort()
           |> Enum.flat_map(fn filename ->
-            path = Path.join(logs_dir, filename)
-            content = File.read!(path)
-            parse_subzeroclaw_log(content, filename)
+            # The sandbox can write here (rw bind): skip links and non-files.
+            case WorkspaceFS.read_regular(Path.join(logs_dir, filename)) do
+              {:ok, content} -> parse_subzeroclaw_log(content, filename)
+              {:error, _} -> []
+            end
           end)
         else
           []
@@ -1671,27 +1673,24 @@ defmodule Genswarms.Agents.AgentServer do
     workspace = effective_workspace(state)
 
     if workspace && workspace != "" do
-      inbox_dir = Path.join(Path.expand(workspace), ".inbox")
+      filename = String.pad_leading(Integer.to_string(seq), 4, "0") <> "_#{from}.json"
 
-      try do
-        File.mkdir_p!(inbox_dir)
+      msg_data =
+        Jason.encode!(%{
+          from: from,
+          content: content,
+          seq: seq,
+          timestamp: DateTime.utc_now() |> DateTime.to_iso8601()
+        })
 
-        filename = String.pad_leading(Integer.to_string(seq), 4, "0") <> "_#{from}.json"
-        file_path = Path.join(inbox_dir, filename)
+      # The agent owns its workspace; WorkspaceFS never follows its links.
+      case WorkspaceFS.write(workspace, Path.join(".inbox", filename), msg_data) do
+        :ok ->
+          :ok
 
-        msg_data =
-          Jason.encode!(%{
-            from: from,
-            content: content,
-            seq: seq,
-            timestamp: DateTime.utc_now() |> DateTime.to_iso8601()
-          })
-
-        File.write!(file_path, msg_data)
-      rescue
-        e ->
+        {:error, reason} ->
           Logger.debug(
-            "[#{state.swarm_name}/#{state.name}] File-inbox write failed: #{inspect(e)}"
+            "[#{state.swarm_name}/#{state.name}] File-inbox write failed: #{inspect(reason)}"
           )
       end
     end

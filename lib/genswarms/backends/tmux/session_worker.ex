@@ -7,6 +7,7 @@ defmodule Genswarms.Backends.Tmux.SessionWorker do
 
   Record.defrecordp(:file_info, Record.extract(:file_info, from_lib: "kernel/include/file.hrl"))
 
+  alias Genswarms.Agents.WorkspaceFS
   alias Genswarms.Backends.Tmux.Command
 
   @receipt_max_bytes 4_096
@@ -175,7 +176,9 @@ defmodule Genswarms.Backends.Tmux.SessionWorker do
   def handle_call(:interrupt, _from, state) do
     case Command.interrupt(state.config, state.pane_id) do
       :ok ->
-        case write_json_atomic(state.current_turn.interrupted_path, %{status: "interrupted"}) do
+        case write_json_atomic(state.config, state.current_turn.interrupted_path, %{
+               status: "interrupted"
+             }) do
           :ok ->
             metadata = turn_metadata(state, state.current_turn)
             emit(state, {:lifecycle, :interrupted, metadata})
@@ -222,7 +225,7 @@ defmodule Genswarms.Backends.Tmux.SessionWorker do
         _from,
         %{phase: :awaiting_ack, current_turn: %{id: turn_id}} = state
       ) do
-    case write_json_atomic(state.current_turn.ack_path, %{status: "acknowledged"}) do
+    case write_json_atomic(state.config, state.current_turn.ack_path, %{status: "acknowledged"}) do
       :ok ->
         new_state = %{
           state
@@ -751,10 +754,8 @@ defmodule Genswarms.Backends.Tmux.SessionWorker do
         runtime_done_path: runtime_path(state.config, turn.done_path)
       })
 
-    with :ok <- File.mkdir_p(dir),
-         :ok <- write_atomic(turn.task_path, task_document(state, turn, envelope)) do
-      {:ok, turn}
-    else
+    case write_atomic(state.config, turn.task_path, task_document(state, turn, envelope)) do
+      :ok -> {:ok, turn}
       {:error, reason} -> {:error, {:turn_artifact_failed, reason}}
     end
   rescue
@@ -855,20 +856,14 @@ defmodule Genswarms.Backends.Tmux.SessionWorker do
     ])
   end
 
-  defp write_atomic(path, content) do
-    tmp = path <> ".tmp-#{System.unique_integer([:positive])}"
-
-    with :ok <- File.write(tmp, content, [:binary]),
-         :ok <- File.rename(tmp, path) do
-      :ok
-    else
-      {:error, _reason} = error ->
-        _ = File.rm(tmp)
-        error
-    end
+  # Sandboxed runners can write the workspace: never follow their links.
+  defp write_atomic(config, path, content) do
+    rel = Path.relative_to(path, config.workspace)
+    WorkspaceFS.write(config.workspace, rel, content)
   end
 
-  defp write_json_atomic(path, value), do: write_atomic(path, Jason.encode!(value))
+  defp write_json_atomic(config, path, value),
+    do: write_atomic(config, path, Jason.encode!(value))
 
   defp public_session_info(state) do
     info = %{
