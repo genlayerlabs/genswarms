@@ -13,13 +13,14 @@ defmodule Genswarms.SwarmManager do
   require Logger
 
   alias Genswarms.Agents.{AgentSupervisor, AgentServer}
+  alias Genswarms.Backends.DockerBackend
   alias Genswarms.Observability.LogStore
   alias Genswarms.Config.{Loader, SwarmConfig}
   alias Genswarms.Objects.ObjectSupervisor
   alias Genswarms.Objects.ObjectServer
   alias Genswarms.Routing.Router
 
-  defstruct swarms: %{}
+  defstruct swarms: %{}, starts: %{}
 
   @type swarm_info :: %{
           config: SwarmConfig.t(),
@@ -29,7 +30,8 @@ defmodule Genswarms.SwarmManager do
         }
 
   @type t :: %__MODULE__{
-          swarms: %{String.t() => swarm_info()}
+          swarms: %{String.t() => swarm_info()},
+          starts: map()
         }
 
   # Client API
@@ -54,20 +56,57 @@ defmodule Genswarms.SwarmManager do
     GenServer.call(__MODULE__, {:start_from_config, config}, 60_000)
   end
 
+  @doc "Starts from a native desired IR document, persisting its immutable seed before boot."
+  def start_from_ir(document),
+    do: GenServer.call(__MODULE__, {:start_from_ir, document}, 60_000)
+
+  @doc "Restores a stored IR seed and its overlays without the original config file."
+  def restore_swarm(name), do: GenServer.call(__MODULE__, {:restore_swarm, name}, 60_000)
+
   @doc """
   Stops a running swarm.
   """
-  @spec stop(String.t()) :: :ok | {:error, term()}
+  @spec stop(String.t()) :: {:ok, String.t() | nil} | {:error, term()}
   def stop(swarm_name) do
-    GenServer.call(__MODULE__, {:stop, swarm_name})
+    # Supervisor shutdown may itself allow five seconds for a blocked child.
+    GenServer.call(__MODULE__, {:stop, swarm_name}, 60_000)
   end
 
   @doc """
   Gets the status of a swarm.
+
+  The manager only answers with its own bookkeeping (status, timestamps,
+  config counts). The per-process part -- `agents`, `objects` and
+  `agent_counts`, which ask every agent and object for `:get_status` -- is
+  collected afterwards in the CALLING process, never inside the manager.
+
+  Doing that fan-out inside the manager deadlocked it against any object
+  that calls back into the manager (e.g. `add_agent/3` from a handler):
+  the manager waited on the object's `:get_status` while the object waited
+  on the manager, until the 5 s call timeouts fired, stalling every manager
+  call for the duration. Outside the manager the caller may still wait for
+  a busy process, but nothing waits on the caller, so there is no cycle.
   """
   @spec status(String.t()) :: {:ok, map()} | {:error, :not_found}
   def status(swarm_name) do
-    GenServer.call(__MODULE__, {:status, swarm_name})
+    with {:ok, status} <- GenServer.call(__MODULE__, {:status, swarm_name}) do
+      {:ok, put_runtime_status(status, swarm_name)}
+    end
+  end
+
+  # A swarm still running its init callbacks reports no processes: those
+  # callbacks may themselves be waiting for this manager.
+  defp put_runtime_status(%{runtime_pending: true} = status, _swarm_name), do: status
+
+  defp put_runtime_status(status, swarm_name) do
+    agents = AgentSupervisor.list_agents(swarm_name)
+
+    %{
+      status
+      | agents: agents,
+        agent_counts: Enum.frequencies_by(agents, & &1.state),
+        objects: ObjectSupervisor.list_objects(swarm_name)
+    }
   end
 
   @doc """
@@ -83,7 +122,7 @@ defmodule Genswarms.SwarmManager do
   """
   @spec send_task(String.t(), atom() | String.t(), String.t()) :: :ok | {:error, term()}
   def send_task(swarm_name, agent_name, task) do
-    agent_name = if is_binary(agent_name), do: String.to_atom(agent_name), else: agent_name
+    agent_name = normalize_name(agent_name)
     AgentServer.send_task(swarm_name, agent_name, task)
   end
 
@@ -228,7 +267,12 @@ defmodule Genswarms.SwarmManager do
   end
 
   defp normalize_name(name) when is_atom(name), do: name
-  defp normalize_name(name) when is_binary(name), do: String.to_atom(name)
+
+  defp normalize_name(name) when is_binary(name) do
+    String.to_existing_atom(name)
+  rescue
+    ArgumentError -> name
+  end
 
   @doc """
   Returns the effective in-memory SwarmConfig for a swarm (seed ⊕ overlay).
@@ -236,6 +280,12 @@ defmodule Genswarms.SwarmManager do
   @spec get_full_config(String.t()) :: {:ok, map()} | {:error, :swarm_not_found}
   def get_full_config(swarm_name) do
     GenServer.call(__MODULE__, {:get_full_config, swarm_name})
+  end
+
+  @doc "Restarts one agent from its complete effective configuration."
+  @spec restart_agent(String.t(), atom() | String.t()) :: {:ok, pid()} | {:error, term()}
+  def restart_agent(swarm_name, agent_name) do
+    GenServer.call(__MODULE__, {:restart_agent, swarm_name, agent_name}, 30_000)
   end
 
   # Server callbacks
@@ -246,10 +296,10 @@ defmodule Genswarms.SwarmManager do
   end
 
   @impl true
-  def handle_call({:start_swarm, config_path}, _from, state) do
+  def handle_call({:start_swarm, config_path}, from, state) do
     case Loader.load(config_path) do
       {:ok, config} ->
-        do_start_swarm(config, config_path, state)
+        do_start_swarm(config, config_path, state, from)
 
       {:error, reason} ->
         LogStore.log(
@@ -264,10 +314,10 @@ defmodule Genswarms.SwarmManager do
     end
   end
 
-  def handle_call({:start_from_config, config_map}, _from, state) do
+  def handle_call({:start_from_config, config_map}, from, state) do
     case SwarmConfig.parse(config_map) do
       {:ok, config} ->
-        do_start_swarm(config, nil, state)
+        do_start_swarm(config, nil, state, from)
 
       {:error, reason} ->
         LogStore.log(
@@ -280,6 +330,27 @@ defmodule Genswarms.SwarmManager do
 
         {:reply, {:error, reason}, state}
     end
+  end
+
+  def handle_call({:start_from_ir, document}, from, state) do
+    case Genswarms.IR.State.parse(document) do
+      {:ok, ir} -> start_ir(ir, from, state)
+      {:error, _} -> {:reply, {:error, :invalid_ir_seed}, state}
+    end
+  end
+
+  def handle_call({:restore_swarm, name}, from, state) do
+    case Genswarms.CLI.SwarmRegistry.load_ir_seed(name) do
+      {:ok, ir} -> start_ir(ir, from, state)
+      error -> {:reply, error, state}
+    end
+  end
+
+  def handle_call({:stop, swarm_name}, _from, %{starts: starts} = state)
+      when is_map_key(starts, swarm_name) do
+    config_path = state.swarms[swarm_name].config_path
+    state = finish_start(swarm_name, {:error, :start_cancelled}, state)
+    {:reply, {:ok, config_path}, state}
   end
 
   def handle_call({:stop, swarm_name}, _from, state) do
@@ -326,18 +397,18 @@ defmodule Genswarms.SwarmManager do
         {:reply, {:error, :not_found}, state}
 
       swarm_info ->
-        agents = AgentSupervisor.list_agents(swarm_name)
-        agent_counts = AgentSupervisor.count_by_state(swarm_name)
-        objects = ObjectSupervisor.list_objects(swarm_name)
-
+        # Never call agents or objects from here: any of them may be blocked
+        # calling this manager. status/1 fills the per-process fields in the
+        # caller (see put_runtime_status/2).
         status = %{
           name: swarm_name,
           status: swarm_info.status,
+          runtime_pending: swarm_info.status == :starting,
           started_at: swarm_info.started_at,
           config_path: Map.get(swarm_info, :config_path),
-          agents: agents,
-          objects: objects,
-          agent_counts: agent_counts,
+          agents: [],
+          objects: [],
+          agent_counts: %{},
           config: %{
             agent_count: length(swarm_info.config.agents),
             object_count: length(swarm_info.config.objects || []),
@@ -415,11 +486,15 @@ defmodule Genswarms.SwarmManager do
 
       swarm_info ->
         with :ok <- Genswarms.IR.Gate.validate_add_agent(swarm_info.config, spec),
+             :ok <- validate_new_node_edges(swarm_info.config, spec, opts),
              {:ok, name, new_info} <- do_add_agent(swarm_name, swarm_info, spec, opts) do
           new_state = put_swarm(state, swarm_name, new_info)
-          maybe_persist(opts, swarm_name, :add_agent, normalize_spec_for_overlay(spec, opts))
+
+          saved =
+            maybe_persist(opts, swarm_name, :add_agent, normalize_spec_for_overlay(spec, opts))
+
           broadcast_topology_changed(swarm_name)
-          {:reply, {:ok, name}, new_state}
+          mutation_reply(saved, {:ok, name}, new_state)
         else
           {:error, _} = err -> {:reply, err, state}
         end
@@ -435,9 +510,9 @@ defmodule Genswarms.SwarmManager do
         case do_remove_agent(swarm_name, swarm_info, agent_name) do
           {:ok, new_info} ->
             new_state = put_swarm(state, swarm_name, new_info)
-            maybe_persist(opts, swarm_name, :remove_agent, %{name: agent_name})
+            saved = maybe_persist(opts, swarm_name, :remove_agent, %{name: agent_name})
             broadcast_topology_changed(swarm_name)
-            {:reply, :ok, new_state}
+            mutation_reply(saved, :ok, new_state)
 
           {:error, _} = err ->
             {:reply, err, state}
@@ -451,15 +526,17 @@ defmodule Genswarms.SwarmManager do
         {:reply, {:error, :swarm_not_found}, state}
 
       swarm_info ->
-        case do_add_object(swarm_name, swarm_info, spec, opts) do
-          {:ok, name, new_info} ->
-            new_state = put_swarm(state, swarm_name, new_info)
-            maybe_persist(opts, swarm_name, :add_object, normalize_spec_for_overlay(spec, opts))
-            broadcast_topology_changed(swarm_name)
-            {:reply, {:ok, name}, new_state}
+        with :ok <- validate_new_node_edges(swarm_info.config, spec, opts),
+             {:ok, name, new_info} <- do_add_object(swarm_name, swarm_info, spec, opts) do
+          new_state = put_swarm(state, swarm_name, new_info)
 
-          {:error, _} = err ->
-            {:reply, err, state}
+          saved =
+            maybe_persist(opts, swarm_name, :add_object, normalize_spec_for_overlay(spec, opts))
+
+          broadcast_topology_changed(swarm_name)
+          mutation_reply(saved, {:ok, name}, new_state)
+        else
+          {:error, _} = err -> {:reply, err, state}
         end
     end
   end
@@ -473,9 +550,9 @@ defmodule Genswarms.SwarmManager do
         case do_remove_object(swarm_name, swarm_info, object_name) do
           {:ok, new_info} ->
             new_state = put_swarm(state, swarm_name, new_info)
-            maybe_persist(opts, swarm_name, :remove_object, %{name: object_name})
+            saved = maybe_persist(opts, swarm_name, :remove_object, %{name: object_name})
             broadcast_topology_changed(swarm_name)
-            {:reply, :ok, new_state}
+            mutation_reply(saved, :ok, new_state)
 
           {:error, _} = err ->
             {:reply, err, state}
@@ -492,9 +569,12 @@ defmodule Genswarms.SwarmManager do
         case do_update_object_config(swarm_name, swarm_info, object_name, patch) do
           {:ok, name, new_info} ->
             new_state = put_swarm(state, swarm_name, new_info)
-            maybe_persist(opts, swarm_name, :update_config, %{name: object_name, config: patch})
+
+            saved =
+              maybe_persist(opts, swarm_name, :update_config, %{name: object_name, config: patch})
+
             broadcast_topology_changed(swarm_name)
-            {:reply, {:ok, name}, new_state}
+            mutation_reply(saved, {:ok, name}, new_state)
 
           {:error, _} = err ->
             {:reply, err, state}
@@ -508,19 +588,18 @@ defmodule Genswarms.SwarmManager do
         {:reply, {:error, :swarm_not_found}, state}
 
       swarm_info ->
-        case Router.add_edges(swarm_name, edges) do
-          :ok ->
-            new_config =
-              update_in_config_topology(swarm_info.config, edges, &Enum.uniq(&1 ++ edges))
+        with :ok <- validate_edge_nodes(swarm_info.config, edges),
+             :ok <- Router.add_edges(swarm_name, edges) do
+          new_config =
+            update_in_config_topology(swarm_info.config, edges, &Enum.uniq(&1 ++ edges))
 
-            new_info = %{swarm_info | config: new_config}
-            new_state = put_swarm(state, swarm_name, new_info)
-            maybe_persist(opts, swarm_name, :add_topology_edges, %{edges: edges})
-            broadcast_topology_changed(swarm_name)
-            {:reply, :ok, new_state}
-
-          err ->
-            {:reply, err, state}
+          new_info = %{swarm_info | config: new_config}
+          new_state = put_swarm(state, swarm_name, new_info)
+          saved = maybe_persist(opts, swarm_name, :add_topology_edges, %{edges: edges})
+          broadcast_topology_changed(swarm_name)
+          mutation_reply(saved, :ok, new_state)
+        else
+          err -> {:reply, err, state}
         end
     end
   end
@@ -537,9 +616,9 @@ defmodule Genswarms.SwarmManager do
             new_config = %{swarm_info.config | topology: new_topology}
             new_info = %{swarm_info | config: new_config}
             new_state = put_swarm(state, swarm_name, new_info)
-            maybe_persist(opts, swarm_name, :remove_topology_edges, %{edges: edges})
+            saved = maybe_persist(opts, swarm_name, :remove_topology_edges, %{edges: edges})
             broadcast_topology_changed(swarm_name)
-            {:reply, :ok, new_state}
+            mutation_reply(saved, :ok, new_state)
 
           err ->
             {:reply, err, state}
@@ -554,6 +633,29 @@ defmodule Genswarms.SwarmManager do
     end
   end
 
+  def handle_call({:restart_agent, swarm_name, agent_name}, _from, state) do
+    case Map.get(state.swarms, swarm_name) do
+      nil ->
+        {:reply, {:error, :swarm_not_found}, state}
+
+      swarm_info ->
+        case Enum.find(swarm_info.config.agents, &(to_string(&1.name) == to_string(agent_name))) do
+          nil ->
+            {:reply, {:error, :agent_not_found}, state}
+
+          agent ->
+            agent_name = agent.name
+
+            connections =
+              for {from, to} <- swarm_info.config.topology, from == agent_name, do: to
+
+            config = Map.put(agent, :connections, connections)
+            result = AgentSupervisor.restart_agent(swarm_name, agent_name, config)
+            {:reply, result, state}
+        end
+    end
+  end
+
   def handle_call({:scale_agent_group, swarm_name, base_name, target_count, opts}, _from, state) do
     case Map.get(state.swarms, swarm_name) do
       nil ->
@@ -565,22 +667,76 @@ defmodule Genswarms.SwarmManager do
                do_scale_agent_group(swarm_name, swarm_info, base_name, target_count, opts) do
           new_state = put_swarm(state, swarm_name, new_info)
 
-          maybe_persist(opts, swarm_name, :scale_agent_group, %{
-            base_name: base_name,
-            target_count: target_count
-          })
+          saved =
+            maybe_persist(opts, swarm_name, :scale_agent_group, %{
+              base_name: base_name,
+              target_count: target_count
+            })
 
           broadcast_topology_changed(swarm_name)
-          {:reply, {:ok, result}, new_state}
+          mutation_reply(saved, {:ok, result}, new_state)
         else
           {:error, _} = err -> {:reply, err, state}
         end
     end
   end
 
+  @impl true
+  def handle_info({:startup_timeout, swarm, token}, state) do
+    case state.starts[swarm] do
+      %{token: ^token} = pending ->
+        {:noreply, finish_start(swarm, startup_error(pending, :timeout), state)}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(message, state) do
+    response =
+      Enum.find_value(state.starts, fn
+        {swarm, %{request: {request, name}}} ->
+          case :gen_server.check_response(message, request) do
+            :no_reply -> nil
+            response -> {swarm, name, response}
+          end
+
+        _ ->
+          nil
+      end)
+
+    case response do
+      nil ->
+        {:noreply, state}
+
+      {swarm, name, response} ->
+        state = put_in(state.starts[swarm].request, nil)
+
+        case response do
+          {:reply, %{state: status}} when status in [:idle, :working] ->
+            {:noreply, advance_start(swarm, state)}
+
+          _ ->
+            error = startup_error(state.starts[swarm], {:object_not_ready, name})
+            {:noreply, finish_start(swarm, error, state)}
+        end
+    end
+  end
+
   # Private functions
 
-  defp do_start_swarm(config, config_path, state) do
+  defp start_ir(ir, from, state) do
+    with :desired <- ir.phase,
+         :ok <- Genswarms.IR.State.validate_resolved(ir),
+         {:ok, config} <- Genswarms.IR.ToConfig.swarm_config(ir) do
+      do_start_swarm(config, nil, state, from, ir)
+    else
+      :observed -> {:reply, {:error, :expected_desired_ir}, state}
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  defp do_start_swarm(config, config_path, state, from, ir_seed \\ nil) do
     swarm_name = config.name
 
     case Genswarms.IR.Gate.validate_start(config) do
@@ -597,11 +753,37 @@ defmodule Genswarms.SwarmManager do
         {:reply, {:error, reason}, state}
 
       :ok ->
-        start_validated_swarm(config, config_path, state, swarm_name)
+        with {:ok, events} <- recovery_events(swarm_name),
+             :ok <- validate_replay_events(events),
+             :ok <- persist_ir_seed(ir_seed, swarm_name, state) do
+          start_validated_swarm(config, config_path, state, swarm_name, events, from)
+        else
+          {:error, reason} -> {:reply, {:error, reason}, state}
+        end
     end
   end
 
-  defp start_validated_swarm(config, config_path, state, swarm_name) do
+  defp recovery_events(name) do
+    {:ok, Genswarms.CLI.SwarmRegistry.load_overlay(name) |> Enum.with_index()}
+  rescue
+    _ -> {:error, :invalid_persisted_overlay}
+  end
+
+  defp persist_ir_seed(nil, name, _state) do
+    case Genswarms.CLI.SwarmRegistry.load_ir_seed(name) do
+      {:error, :not_found} -> :ok
+      {:ok, _} -> {:error, :use_persisted_ir_restore}
+      error -> error
+    end
+  end
+
+  defp persist_ir_seed(seed, name, state) do
+    if Map.has_key?(state.swarms, name),
+      do: {:error, :already_exists},
+      else: Genswarms.CLI.SwarmRegistry.save_ir_seed(seed)
+  end
+
+  defp start_validated_swarm(config, config_path, state, swarm_name, overlay_events, from) do
     if Map.has_key?(state.swarms, swarm_name) do
       LogStore.log(
         :error,
@@ -623,7 +805,6 @@ defmodule Genswarms.SwarmManager do
       # manager's spec, the runtime object, and the overlay disagreeing.
       # Events are loaded ONCE and indexed so the fold and the replay agree
       # on exactly which events were consumed.
-      overlay_events = Genswarms.CLI.SwarmRegistry.load_overlay(swarm_name) |> Enum.with_index()
       {config, consumed} = prefold_update_config_events(config, overlay_events)
 
       object_count = length(config.objects || [])
@@ -697,39 +878,40 @@ defmodule Genswarms.SwarmManager do
       all_results = agent_results ++ object_results
       errors = Enum.filter(all_results, &match?({:error, _}, &1))
 
-      final_status = if Enum.empty?(errors), do: :running, else: :error
+      events =
+        for {{op, payload}, index} <- overlay_events,
+            not MapSet.member?(consumed, index),
+            do: {op, payload, index}
 
-      updated_info = %{swarm_info | status: final_status}
-      final_state = %{new_state | swarms: Map.put(new_state.swarms, swarm_name, updated_info)}
+      token = make_ref()
 
-      # Broadcast start event
-      Phoenix.PubSub.broadcast(
-        Genswarms.PubSub,
-        "swarm:#{swarm_name}",
-        {:swarm_started, swarm_name, final_status}
-      )
+      timeout =
+        case Application.get_env(:genswarms, :startup_timeout_ms, 30_000) do
+          n when is_integer(n) and n > 0 and n <= 50_000 -> n
+          _ -> 30_000
+        end
 
-      error_details = Enum.map(errors, fn {:error, reason} -> inspect(reason) end)
+      timer = Process.send_after(self(), {:startup_timeout, swarm_name, token}, timeout)
 
-      emit_telemetry(:swarm_started, %{
-        swarm: swarm_name,
-        agent_count: length(config.agents),
-        object_count: object_count,
-        status: final_status,
-        error_count: length(errors),
-        errors: error_details,
-        level: if(errors == [], do: :info, else: :error)
-      })
+      pending = %{
+        from: from,
+        events: events,
+        objects: Enum.map(config.objects || [], & &1.name),
+        request: nil,
+        event: nil,
+        timer: timer,
+        token: token,
+        deadline: System.monotonic_time(:millisecond) + timeout
+      }
 
-      if Enum.empty?(errors) do
-        # Replay overlay events on top of the freshly started seed (the
-        # :update_config events already folded above are skipped)
-        replayed_state = replay_overlay(swarm_name, final_state, overlay_events, consumed)
+      new_state = %{new_state | starts: Map.put(new_state.starts, swarm_name, pending)}
 
-        {:reply, {:ok, swarm_name}, replayed_state}
-      else
-        {:reply, {:error, {:partial_start, errors}}, final_state}
-      end
+      state =
+        if errors == [],
+          do: advance_start(swarm_name, new_state),
+          else: finish_start(swarm_name, {:error, {:partial_start, errors}}, new_state)
+
+      {:noreply, state}
     end
   end
 
@@ -742,17 +924,8 @@ defmodule Genswarms.SwarmManager do
   end
 
   defp do_pause_containers(swarm_name) do
-    prefix = "szc-#{swarm_name}-"
-
-    case System.cmd("docker", ["ps", "--filter", "name=#{prefix}", "--format", "{{.Names}}"],
-           stderr_to_stdout: true
-         ) do
-      {output, 0} ->
-        containers =
-          output
-          |> String.split("\n", trim: true)
-          |> Enum.filter(&String.starts_with?(&1, prefix))
-
+    case DockerBackend.swarm_containers(swarm_name, :running) do
+      {:ok, containers} ->
         if containers == [] do
           {:ok, 0}
         else
@@ -767,33 +940,14 @@ defmodule Genswarms.SwarmManager do
           {:ok, Enum.count(results, &(&1 == :ok))}
         end
 
-      {err, _} ->
+      {:error, err} ->
         {:error, err}
     end
   end
 
   defp do_resume_containers(swarm_name) do
-    prefix = "szc-#{swarm_name}-"
-
-    case System.cmd(
-           "docker",
-           [
-             "ps",
-             "--filter",
-             "name=#{prefix}",
-             "--filter",
-             "status=paused",
-             "--format",
-             "{{.Names}}"
-           ],
-           stderr_to_stdout: true
-         ) do
-      {output, 0} ->
-        containers =
-          output
-          |> String.split("\n", trim: true)
-          |> Enum.filter(&String.starts_with?(&1, prefix))
-
+    case DockerBackend.swarm_containers(swarm_name, :paused) do
+      {:ok, containers} ->
         if containers == [] do
           {:ok, 0}
         else
@@ -808,28 +962,151 @@ defmodule Genswarms.SwarmManager do
           {:ok, Enum.count(results, &(&1 == :ok))}
         end
 
-      {err, _} ->
+      {:error, err} ->
         {:error, err}
     end
   end
 
   # -- Overlay replay --
 
-  defp replay_overlay(swarm_name, state, indexed_events, consumed) do
-    events =
-      for {{op, payload}, idx} <- indexed_events,
-          not MapSet.member?(consumed, idx),
-          do: {op, payload}
+  @replay_ops ~w(add_agent remove_agent add_object remove_object update_config add_topology_edges remove_topology_edges scale_agent_group)a
 
-    if events == [] do
-      state
+  defp validate_replay_events(events) do
+    Enum.reduce_while(events, :ok, fn {{op, payload}, index}, :ok ->
+      reason =
+        cond do
+          op not in @replay_ops -> :unknown_operation
+          not is_map(payload) -> :invalid_payload
+          op == :update_config and not is_map(payload[:config]) -> :invalid_payload
+          true -> nil
+        end
+
+      if reason,
+        do: {:halt, {:error, {:overlay_replay_failed, index + 1, op, reason}}},
+        else: {:cont, :ok}
+    end)
+  end
+
+  # Asynchronous gen_server requests let init callbacks query this manager.
+  # Each object is checked before applying the next persisted operation.
+  defp advance_start(swarm, state) do
+    if System.monotonic_time(:millisecond) >= state.starts[swarm].deadline do
+      finish_start(swarm, startup_error(state.starts[swarm], :timeout), state)
     else
-      Logger.info("Replaying #{length(events)} overlay events for swarm #{swarm_name}")
-
-      Enum.reduce(events, state, fn {op, payload}, acc_state ->
-        apply_overlay_event(swarm_name, op, payload, acc_state)
-      end)
+      do_advance_start(swarm, state)
     end
+  end
+
+  defp do_advance_start(swarm, state) do
+    pending = state.starts[swarm]
+
+    case {pending.objects, pending.events} do
+      {[name | rest], _} ->
+        server = {:via, Registry, {Genswarms.AgentRegistry, {swarm, name}}}
+        request = :gen_server.send_request(server, :get_status)
+        put_in(state.starts[swarm], %{pending | objects: rest, request: {request, name}})
+
+      {[], [{op, payload, index} | rest]} ->
+        pending = %{pending | events: rest, event: {index + 1, op}}
+        state = put_in(state.starts[swarm], pending)
+
+        case replay_event(swarm, op, payload, state.swarms[swarm]) do
+          {:ok, info} ->
+            objects = if op in [:add_object, :update_config], do: [payload.name], else: []
+
+            state =
+              state
+              |> put_swarm(swarm, info)
+              |> put_in([Access.key(:starts), swarm, :objects], objects)
+
+            advance_start(swarm, state)
+
+          {:error, reason} ->
+            finish_start(swarm, startup_error(pending, reason), state)
+        end
+
+      {[], []} ->
+        finish_start(swarm, :ok, state)
+    end
+  end
+
+  defp startup_error(%{event: nil}, reason), do: {:error, {:startup_failed, reason}}
+
+  defp startup_error(%{event: {index, op}}, reason),
+    do: {:error, {:overlay_replay_failed, index, op, reason}}
+
+  defp finish_start(swarm, result, state) do
+    {pending, starts} = Map.pop(state.starts, swarm)
+    Process.cancel_timer(pending.timer)
+
+    if pending.request do
+      {request, _name} = pending.request
+      :gen_server.receive_response(request, 0)
+    end
+
+    info = state.swarms[swarm]
+    state = %{state | starts: starts}
+
+    {reply, status, state} =
+      case result do
+        :ok ->
+          {{:ok, swarm}, :running, put_swarm(state, swarm, %{info | status: :running})}
+
+        {:error, _} = error ->
+          cleanup_failed_start(swarm, info)
+          {error, :error, %{state | swarms: Map.delete(state.swarms, swarm)}}
+      end
+
+    Phoenix.PubSub.broadcast(Genswarms.PubSub, "swarm:#{swarm}", {:swarm_started, swarm, status})
+
+    emit_telemetry(:swarm_started, %{
+      swarm: swarm,
+      status: status,
+      agent_count: length(info.config.agents),
+      object_count: length(info.config.objects || []),
+      error_count: if(status == :running, do: 0, else: 1),
+      level: if(status == :running, do: :info, else: :error)
+    })
+
+    GenServer.reply(pending.from, reply)
+    state
+  end
+
+  defp cleanup_failed_start(swarm, info) do
+    objects = MapSet.new(info.config.objects || [], & &1.name)
+
+    entries =
+      Registry.select(Genswarms.AgentRegistry, [
+        {{{swarm, :"$1"}, :"$2", :_}, [], [{{:"$1", :"$2"}}]}
+      ])
+
+    for {name, pid} <- entries do
+      # Do not query object status: the callback may be blocked in init.
+      if MapSet.member?(objects, name) do
+        DynamicSupervisor.terminate_child(Genswarms.AgentSupervisor, pid)
+      else
+        case AgentSupervisor.stop_agent(swarm, name) do
+          :ok -> :ok
+          _ -> DynamicSupervisor.terminate_child(Genswarms.AgentSupervisor, pid)
+        end
+      end
+
+      await_unregistered(swarm, name)
+    end
+
+    Router.unregister_topology(swarm)
+  end
+
+  defp replay_event(swarm, op, payload, info) do
+    case apply_overlay_event(swarm, op, payload, info) do
+      {:ok, %{failed: [_ | _] = failed}, _new_info} -> {:error, {:partial_scale, failed}}
+      {:ok, _result, new_info} -> {:ok, new_info}
+      result -> result
+    end
+  rescue
+    _ -> {:error, :invalid_replay_operation}
+  catch
+    :exit, _ -> {:error, :replay_operation_exited}
   end
 
   # Pure pre-start fold of :update_config overlay events into the seed config
@@ -896,141 +1173,40 @@ defmodule Genswarms.SwarmManager do
     end
   end
 
-  defp apply_overlay_event(swarm_name, :add_agent, payload, state) do
+  defp apply_overlay_event(swarm_name, :add_agent, payload, info) do
     {connections, payload} = Map.pop(payload, :_connections, [])
     {incoming, spec} = Map.pop(payload, :_incoming, [])
-
-    case Map.get(state.swarms, swarm_name) do
-      nil ->
-        state
-
-      swarm_info ->
-        case do_add_agent(swarm_name, swarm_info, spec,
-               connections: connections,
-               incoming: incoming
-             ) do
-          {:ok, _name, new_info} ->
-            put_swarm(state, swarm_name, new_info)
-
-          {:error, reason} ->
-            Logger.warning(
-              "Overlay replay: failed to apply add_agent #{inspect(spec[:name])}: #{inspect(reason)}"
-            )
-
-            state
-        end
-    end
+    do_add_agent(swarm_name, info, spec, connections: connections, incoming: incoming)
   end
 
-  defp apply_overlay_event(swarm_name, :remove_agent, %{name: name}, state) do
-    case Map.get(state.swarms, swarm_name) do
-      nil ->
-        state
+  defp apply_overlay_event(swarm_name, :remove_agent, %{name: name}, info),
+    do: do_remove_agent(swarm_name, info, name)
 
-      swarm_info ->
-        case do_remove_agent(swarm_name, swarm_info, name) do
-          {:ok, new_info} -> put_swarm(state, swarm_name, new_info)
-          _ -> state
-        end
-    end
-  end
-
-  defp apply_overlay_event(swarm_name, :add_object, payload, state) do
+  defp apply_overlay_event(swarm_name, :add_object, payload, info) do
     {connections, payload} = Map.pop(payload, :_connections, [])
     {incoming, spec} = Map.pop(payload, :_incoming, [])
+    do_add_object(swarm_name, info, spec, connections: connections, incoming: incoming)
+  end
 
-    case Map.get(state.swarms, swarm_name) do
-      nil ->
-        state
+  defp apply_overlay_event(swarm_name, :update_config, %{name: name, config: patch}, info),
+    do: do_update_object_config(swarm_name, info, name, patch)
 
-      swarm_info ->
-        case do_add_object(swarm_name, swarm_info, spec,
-               connections: connections,
-               incoming: incoming
-             ) do
-          {:ok, _name, new_info} ->
-            put_swarm(state, swarm_name, new_info)
+  defp apply_overlay_event(swarm_name, :remove_object, %{name: name}, info),
+    do: do_remove_object(swarm_name, info, name)
 
-          {:error, reason} ->
-            Logger.warning(
-              "Overlay replay: failed to apply add_object #{inspect(spec[:name])}: #{inspect(reason)}"
-            )
+  defp apply_overlay_event(swarm_name, :add_topology_edges, %{edges: edges}, info) do
+    edges = replay_edges(edges)
 
-            state
-        end
+    with :ok <- Router.add_edges(swarm_name, edges) do
+      {:ok, %{info | config: update_in_config_topology(info.config, edges, nil)}}
     end
   end
 
-  defp apply_overlay_event(swarm_name, :update_config, %{name: name, config: patch}, state) do
-    case Map.get(state.swarms, swarm_name) do
-      nil ->
-        state
+  defp apply_overlay_event(swarm_name, :remove_topology_edges, %{edges: edges}, info) do
+    edges = replay_edges(edges)
 
-      swarm_info ->
-        case do_update_object_config(swarm_name, swarm_info, name, patch) do
-          {:ok, _name, new_info} ->
-            put_swarm(state, swarm_name, new_info)
-
-          {:error, reason} ->
-            Logger.warning(
-              "Overlay replay: failed to apply update_config on #{inspect(name)}: #{inspect(reason)}"
-            )
-
-            state
-        end
-    end
-  end
-
-  defp apply_overlay_event(swarm_name, :remove_object, %{name: name}, state) do
-    case Map.get(state.swarms, swarm_name) do
-      nil ->
-        state
-
-      swarm_info ->
-        case do_remove_object(swarm_name, swarm_info, name) do
-          {:ok, new_info} -> put_swarm(state, swarm_name, new_info)
-          _ -> state
-        end
-    end
-  end
-
-  defp apply_overlay_event(swarm_name, :add_topology_edges, %{edges: edges}, state) do
-    case Map.get(state.swarms, swarm_name) do
-      nil ->
-        state
-
-      swarm_info ->
-        edges_tuples =
-          Enum.map(edges, fn
-            [f, t] -> {f, t}
-            {f, t} -> {f, t}
-          end)
-
-        Router.add_edges(swarm_name, edges_tuples)
-        new_config = update_in_config_topology(swarm_info.config, edges_tuples, nil)
-        put_swarm(state, swarm_name, %{swarm_info | config: new_config})
-    end
-  end
-
-  defp apply_overlay_event(swarm_name, :remove_topology_edges, %{edges: edges}, state) do
-    case Map.get(state.swarms, swarm_name) do
-      nil ->
-        state
-
-      swarm_info ->
-        edges_tuples =
-          Enum.map(edges, fn
-            [f, t] -> {f, t}
-            {f, t} -> {f, t}
-          end)
-
-        Router.remove_edges(swarm_name, edges_tuples)
-        new_topology = swarm_info.config.topology -- edges_tuples
-
-        put_swarm(state, swarm_name, %{
-          swarm_info
-          | config: %{swarm_info.config | topology: new_topology}
-        })
+    with :ok <- Router.remove_edges(swarm_name, edges) do
+      {:ok, %{info | config: %{info.config | topology: info.config.topology -- edges}}}
     end
   end
 
@@ -1038,27 +1214,18 @@ defmodule Genswarms.SwarmManager do
          swarm_name,
          :scale_agent_group,
          %{base_name: base, target_count: n},
-         state
-       ) do
-    case Map.get(state.swarms, swarm_name) do
-      nil ->
-        state
+         info
+       ),
+       do: do_scale_agent_group(swarm_name, info, base, n, [])
 
-      swarm_info ->
-        case do_scale_agent_group(swarm_name, swarm_info, base, n, []) do
-          {:ok, _result, new_info} -> put_swarm(state, swarm_name, new_info)
-          _ -> state
-        end
-    end
-  end
+  defp apply_overlay_event(_swarm, _op, _payload, _info), do: {:error, :invalid_payload}
 
-  defp apply_overlay_event(swarm_name, op, payload, state) do
-    Logger.warning(
-      "Overlay replay: unknown op #{inspect(op)} for swarm #{swarm_name}: #{inspect(payload)}"
-    )
-
-    state
-  end
+  defp replay_edges(edges),
+    do:
+      Enum.map(edges, fn
+        [from, to] -> {from, to}
+        {from, to} -> {from, to}
+      end)
 
   # -- Dynamic mutation helpers --
 
@@ -1215,6 +1382,10 @@ defmodule Genswarms.SwarmManager do
                         # atomic (all-or-nothing), same as any other
                         # failure branch here.
                         ObjectSupervisor.stop_object(swarm_name, name)
+                        # Registry deregistration is eventually consistent;
+                        # without this a rollback re-add right after (see
+                        # do_update_object_config) hits already_exists.
+                        await_unregistered(swarm_name, name)
                         Router.remove_edges(swarm_name, all_new_edges)
                         {:error, {:object_init_failed, init_reason}}
                     end
@@ -1344,11 +1515,16 @@ defmodule Genswarms.SwarmManager do
           Enum.reduce(to_add, {[], [], info_after_remove}, fn name, {add_acc, fail_acc, info} ->
             new_spec = derive_agent_spec(template, base_name, name)
 
-            # Auto-connect new agent matching existing template's topology edges
+            # Auto-connect new agent matching existing template's topology edges,
+            # skipping peers that no longer exist (e.g. removed above)
+            live = node_names(info.config)
             connections = derived_connections(swarm_info.config.topology, template_name(template))
             incoming = derived_incoming(swarm_info.config.topology, template_name(template))
 
-            opts = [connections: connections, incoming: incoming]
+            opts = [
+              connections: Enum.filter(connections, &known_node?(live, &1)),
+              incoming: Enum.filter(incoming, &known_node?(live, &1))
+            ]
 
             case do_add_agent(swarm_name, info, new_spec, opts) do
               {:ok, _name, new_info} -> {[name | add_acc], fail_acc, new_info}
@@ -1383,7 +1559,7 @@ defmodule Genswarms.SwarmManager do
   defp spec_has_name?(spec, name) do
     case Map.get(spec, :name) do
       ^name -> true
-      n when is_binary(n) -> String.to_atom(n) == name
+      n when is_binary(n) -> n == to_string(name)
       _ -> false
     end
   end
@@ -1392,7 +1568,7 @@ defmodule Genswarms.SwarmManager do
 
   defp find_template_spec(agents, base_name) do
     # Prefer `base_name_1`, fall back to `base_name`, fall back to any `base_name_*`
-    Enum.find(agents, &spec_has_name?(&1, :"#{base_name}_1")) ||
+    Enum.find(agents, &(to_string(&1.name) == "#{base_name}_1")) ||
       Enum.find(agents, &spec_has_name?(&1, base_name)) ||
       Enum.find(agents, fn spec ->
         n = Map.get(spec, :name) |> to_string()
@@ -1459,6 +1635,38 @@ defmodule Genswarms.SwarmManager do
     end
   end
 
+  # Names of the swarm's declared agents and objects, as strings.
+  defp node_names(config) do
+    MapSet.new(config.agents ++ (config.objects || []), &to_string(&1.name))
+  end
+
+  # Live mutations may only wire declared nodes (plus `adding`, the node being
+  # added). Same error shape as config-time topology validation.
+  defp validate_edge_nodes(config, edges, adding \\ []) do
+    known = Enum.into(adding, node_names(config), &to_string/1)
+
+    unknown =
+      for {from, to} <- edges,
+          node <- [from, to],
+          not known_node?(known, node),
+          uniq: true,
+          do: {:unknown_agent, node}
+
+    if unknown == [], do: :ok, else: {:error, {:invalid_topology, unknown}}
+  end
+
+  defp known_node?(known, node) when is_atom(node) or is_binary(node),
+    do: to_string(node) in known
+
+  defp known_node?(_known, _node), do: false
+
+  defp validate_new_node_edges(config, spec, opts) do
+    name = Map.get(spec, :name)
+    out_edges = for to <- Keyword.get(opts, :connections, []), do: {name, to}
+    in_edges = for from <- Keyword.get(opts, :incoming, []), do: {from, name}
+    validate_edge_nodes(config, out_edges ++ in_edges, [name])
+  end
+
   defp update_in_config_topology(config, edges, _merge_fun) do
     %{config | topology: Enum.uniq(config.topology ++ edges)}
   end
@@ -1473,7 +1681,14 @@ defmodule Genswarms.SwarmManager do
     else
       :ok
     end
+  rescue
+    _ -> {:error, :overlay_storage_error}
   end
+
+  defp mutation_reply(:ok, reply, state), do: {:reply, reply, state}
+
+  defp mutation_reply({:error, _}, _reply, state),
+    do: {:reply, {:error, :applied_but_not_persisted}, state}
 
   defp normalize_spec_for_overlay(spec, opts) do
     spec
@@ -1507,27 +1722,8 @@ defmodule Genswarms.SwarmManager do
   end
 
   defp check_containers_paused(swarm_name) do
-    prefix = "szc-#{swarm_name}-"
-
-    case System.cmd(
-           "docker",
-           [
-             "ps",
-             "--filter",
-             "name=#{prefix}",
-             "--filter",
-             "status=paused",
-             "--format",
-             "{{.Names}}"
-           ],
-           stderr_to_stdout: true
-         ) do
-      {output, 0} ->
-        containers =
-          output
-          |> String.split("\n", trim: true)
-          |> Enum.filter(&String.starts_with?(&1, prefix))
-
+    case DockerBackend.swarm_containers(swarm_name, :paused) do
+      {:ok, containers} ->
         length(containers) > 0
 
       _ ->

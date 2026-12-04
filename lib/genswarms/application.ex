@@ -14,9 +14,11 @@ defmodule Genswarms.Application do
   @impl true
   def start(_type, _args) do
     # Load .env file if present
-    case Genswarms.CLI.EnvManager.auto_load() do
-      {:ok, path} -> IO.puts("[Genswarms] Loaded environment from #{path}")
-      {:error, :not_found} -> :ok
+    if Application.get_env(:genswarms, :load_dotenv, true) do
+      case Genswarms.CLI.EnvManager.auto_load() do
+        {:ok, path} -> IO.puts("[Genswarms] Loaded environment from #{path}")
+        {:error, :not_found} -> :ok
+      end
     end
 
     children = [
@@ -45,6 +47,10 @@ defmodule Genswarms.Application do
     # stateless SQLite default; a batching/pooled/Redis backend would add a
     # buffer or pool here).
     children = children ++ Genswarms.Observability.EventStore.child_specs()
+
+    # Owned by this long-lived application process so topologies survive a
+    # Router restart.
+    Genswarms.Routing.Router.create_table()
 
     opts = [strategy: :one_for_one, name: Genswarms.Supervisor]
     result = Supervisor.start_link(children, opts)

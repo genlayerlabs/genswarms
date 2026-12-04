@@ -42,9 +42,10 @@ defmodule Genswarms.Backends.EgressGuard do
   The forwarder destination is the resolved endpoint, and a per-agent `:endpoint`
   is attacker-influenceable (the dynamic add-agent API). To stop an isolated agent
   being pinned to an untrusted host (which would turn the forwarder itself into an
-  exfiltration channel), a per-agent endpoint is honored only if its host is
-  allowlisted — the server's own endpoint host, or `GENSWARMS_ALLOWED_ENDPOINTS`
-  (comma-separated). The operator-controlled env/default endpoint is always
+  exfiltration channel), a per-agent endpoint is honored only if it is
+  allowlisted — the server's own endpoint host *and port*, or an entry in
+  `GENSWARMS_ALLOWED_ENDPOINTS` (comma-separated `host` = any port, or
+  `host:port` = that port only). The operator-controlled env/default endpoint is always
   trusted. An isolated agent whose endpoint is not allowed fails to start
   (fail closed) rather than forwarding to an arbitrary destination.
   """
@@ -71,19 +72,27 @@ defmodule Genswarms.Backends.EgressGuard do
   #                     a docker volume with the agent. Required on Docker Desktop,
   #                     where a host-side (macOS-kernel) socket cannot be connect()ed
   #                     from a sibling VM container — the socket must be VM-side.
-  defstruct [:kind, :port, :socket_path, :sidecar, :volume]
+  defstruct [:kind, :port, :os_pid, :socket_path, :sidecar, :volume]
 
   @type t :: %__MODULE__{
           kind: :host_socat | :docker_sidecar | nil,
           port: port() | nil,
+          os_pid: pos_integer() | nil,
           socket_path: String.t() | nil,
           sidecar: String.t() | nil,
           volume: String.t() | nil
         }
 
-  @doc "Whether the agent config requested network isolation."
+  @doc """
+  Whether the agent config requested network isolation.
+
+  Data-only configs (JSON/YAML files, the add-agent API) carry the value as the
+  string `"isolated"`; only the IR path normalizes it to the atom. Both spellings
+  mean isolation here — the same rule the tmux and Apple backends apply — so a
+  string never falls through to "open network".
+  """
   @spec isolated?(map()) :: boolean()
-  def isolated?(config), do: Map.get(config, :network, :open) == :isolated
+  def isolated?(config), do: Map.get(config, :network, :open) in [:isolated, "isolated"]
 
   @doc "Sandbox-side path of the forwarder socket (for `.curlrc`)."
   @spec sandbox_socket() :: String.t()
@@ -120,8 +129,8 @@ defmodule Genswarms.Backends.EgressGuard do
 
     * No per-agent `:endpoint` → the operator-controlled env/default endpoint
       (always allowed).
-    * A per-agent `:endpoint` → honored only if its host is allowlisted (the
-      server's own endpoint host, or `GENSWARMS_ALLOWED_ENDPOINTS`). Otherwise
+    * A per-agent `:endpoint` → honored only if its host and port are
+      allowlisted (see `allowed_endpoints/0`). Otherwise
       `{:error, {:endpoint_not_allowed, endpoint}}` — fail closed, so an isolated
       agent is never pinned to an untrusted exfiltration target.
   """
@@ -144,30 +153,57 @@ defmodule Genswarms.Backends.EgressGuard do
   end
 
   @doc """
-  Hosts a per-agent config may point an isolated forwarder at: the server's own
-  endpoint host plus `GENSWARMS_ALLOWED_ENDPOINTS` (comma-separated hosts).
+  `{host, port | :any}` pairs a per-agent config may point an isolated forwarder
+  at. Hosts are lowercased.
+
+    * The server's own endpoint authorises its host **and port** only — another
+      service on the same host (e.g. the orchestrator API next to a local model)
+      is not an LLM endpoint.
+    * `GENSWARMS_ALLOWED_ENDPOINTS` (comma-separated) entries are `host` (any
+      port on that host) or `host:port` (that port only; bracket IPv6 hosts).
+      Malformed entries are dropped (fail closed).
   """
-  @spec allowed_endpoint_hosts() :: [String.t()]
-  def allowed_endpoint_hosts do
-    server_host =
+  @spec allowed_endpoints() :: [{String.t(), pos_integer() | :any}]
+  def allowed_endpoints do
+    server =
       case endpoint_target(operator_endpoint()) do
-        {:ok, {host, _port}} -> [String.downcase(host)]
+        {:ok, {host, port}} -> [{String.downcase(host), port}]
         _ -> []
       end
 
     configured =
       (System.get_env("GENSWARMS_ALLOWED_ENDPOINTS") || "")
       |> String.split(",", trim: true)
-      |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
-      |> Enum.reject(&(&1 == ""))
+      |> Enum.map(&String.trim/1)
+      |> Enum.flat_map(&parse_allowed_entry/1)
 
-    Enum.uniq(server_host ++ configured)
+    Enum.uniq(server ++ configured)
+  end
+
+  defp parse_allowed_entry(""), do: []
+
+  defp parse_allowed_entry(entry) do
+    case URI.new("//" <> entry) do
+      # "host:" parses with no port; refuse it rather than widen it to any port.
+      {:ok, %URI{host: host, port: port, userinfo: nil, path: nil, query: nil, fragment: nil}}
+      when is_binary(host) and host != "" and (is_nil(port) or port in 1..65_535) ->
+        if is_nil(port) and String.ends_with?(entry, ":"),
+          do: [],
+          else: [{String.downcase(host), port || :any}]
+
+      _ ->
+        []
+    end
   end
 
   defp endpoint_host_allowed?(url) do
     case endpoint_target(url) do
-      {:ok, {host, _port}} -> String.downcase(host) in allowed_endpoint_hosts()
-      _ -> false
+      {:ok, {host, port}} ->
+        host = String.downcase(host)
+        Enum.any?(allowed_endpoints(), fn {h, p} -> h == host and p in [:any, port] end)
+
+      _ ->
+        false
     end
   end
 
@@ -264,7 +300,8 @@ defmodule Genswarms.Backends.EgressGuard do
          {:ok, {host, port}} <- endpoint_target(endpoint) do
       socket_path = host_socket_path(workspace)
       File.rm(socket_path)
-      File.write!(Path.join(workspace, ".curlrc"), curlrc_content())
+      # A reused workspace may hold a link left by the last run.
+      write_curlrc!(workspace, curlrc_content())
 
       {socat, args} = socat_command(socket_path, host, port)
 
@@ -278,7 +315,19 @@ defmodule Genswarms.Backends.EgressGuard do
             {:args, args}
           ])
 
-        {:ok, %__MODULE__{kind: :host_socat, port: port_ref, socket_path: socket_path}}
+        os_pid =
+          case Port.info(port_ref, :os_pid) do
+            {:os_pid, pid} when is_integer(pid) and pid > 0 -> pid
+            _ -> nil
+          end
+
+        {:ok,
+         %__MODULE__{
+           kind: :host_socat,
+           port: port_ref,
+           os_pid: os_pid,
+           socket_path: socket_path
+         }}
       end
     end
   end
@@ -301,7 +350,7 @@ defmodule Genswarms.Backends.EgressGuard do
       sidecar = docker_sidecar_name(container_name)
 
       # Route the agent's curl through the shared-volume socket.
-      File.write!(Path.join(workspace, ".curlrc"), curlrc_content(@docker_sandbox_socket))
+      write_curlrc!(workspace, curlrc_content(@docker_sandbox_socket))
 
       # Fresh sidecar + volume (clear any leftovers from a previous run).
       System.cmd("docker", ["rm", "-f", sidecar], stderr_to_stdout: true)
@@ -330,17 +379,56 @@ defmodule Genswarms.Backends.EgressGuard do
     :ok
   end
 
-  def stop_forwarder(%__MODULE__{port: port, socket_path: socket_path}) do
-    if port do
-      try do
-        Port.close(port)
-      rescue
-        _ -> :ok
-      end
-    end
+  def stop_forwarder(%__MODULE__{port: port, os_pid: os_pid, socket_path: socket_path}) do
+    # Port.close/1 closes the BEAM's descriptor but does not reliably terminate
+    # a detached socat listener. Stop the exact child PID first, wait briefly,
+    # and only escalate that same PID if it ignores TERM. Without this, every
+    # completed isolated turn can leave a live host-side network forwarder.
+    terminate_host_process(os_pid)
+    close_port(port)
 
     if socket_path, do: File.rm(socket_path)
     :ok
+  end
+
+  defp terminate_host_process(nil), do: :ok
+
+  defp terminate_host_process(pid) when is_integer(pid) and pid > 0 do
+    case find_executable("kill") do
+      nil ->
+        :ok
+
+      kill ->
+        System.cmd(kill, ["-TERM", Integer.to_string(pid)], stderr_to_stdout: true)
+
+        unless await_process_exit(kill, pid, 10) do
+          System.cmd(kill, ["-KILL", Integer.to_string(pid)], stderr_to_stdout: true)
+          await_process_exit(kill, pid, 10)
+        end
+
+        :ok
+    end
+  end
+
+  defp await_process_exit(_kill, _pid, 0), do: false
+
+  defp await_process_exit(kill, pid, attempts) do
+    case System.cmd(kill, ["-0", Integer.to_string(pid)], stderr_to_stdout: true) do
+      {_, 0} ->
+        Process.sleep(20)
+        await_process_exit(kill, pid, attempts - 1)
+
+      _ ->
+        true
+    end
+  end
+
+  defp close_port(nil), do: :ok
+
+  defp close_port(port) do
+    Port.close(port)
+  rescue
+    _ -> :ok
   end
 
   defp find_executable(name) do
@@ -351,5 +439,9 @@ defmodule Genswarms.Backends.EgressGuard do
     ]
 
     Enum.find(paths, &File.exists?/1) || System.find_executable(name)
+  end
+
+  defp write_curlrc!(workspace, content) do
+    :ok = Genswarms.Agents.WorkspaceFS.write(workspace, ".curlrc", content)
   end
 end

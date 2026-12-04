@@ -39,21 +39,31 @@ Before the children start, `Genswarms.Application.start/2` also calls `Genswarms
 
 After the tree is up, `Genswarms.Observability.TelemetryBridge.attach/0` wires the telemetry event stream into `LogStore` so events are durable, queryable, and streamable over WebSocket.
 
-### How the real tree differs from the README diagram
-
-The diagrams in `README.md` and `CLAUDE.md` are conceptual and do not match the actual process layout. Notable differences, verified against `application.ex`:
-
-| README/CLAUDE diagram says | Actual tree |
-|----------------------------|-------------|
-| `Registry`, `Router`, `SkillsManager`, `AgentDynSup` are children of `SwarmManager` | They are direct children of the top-level `Genswarms.Supervisor`, siblings of `SwarmManager` |
-| Each swarm has its own supervisor subtree | One shared `Genswarms.AgentSupervisor` and one shared `Genswarms.AgentRegistry` serve all swarms |
-| Agents and objects have separate supervisors | Objects run under the **same** `Genswarms.AgentSupervisor` as agents (see `objects/object_supervisor.ex`) |
-| `SwarmRegistry (SQLite)` is a child of the tree | `SwarmRegistry` is a stateless SQLite helper module, not a supervised process |
-| Phoenix is a static child | Phoenix endpoint is started dynamically, not part of the static tree |
-
 ## Per-swarm processes
 
 `Genswarms.SwarmManager` is the lifecycle GenServer. It loads configs, tracks per-swarm status (`:starting | :running | :stopping | :stopped | :error`), and starts agents and objects via thin helper modules that delegate to the shared dynamic supervisor.
+
+Startup waits for object initialization before acknowledging success. The manager
+uses asynchronous OTP status requests: an object's `init` callback can query the
+manager without deadlocking it. Seed objects are checked before overlay replay;
+objects added or reconfigured by an overlay are checked before the next event.
+Unknown overlay operations and malformed updates are rejected before boot.
+An unsuccessful replay stops, cleans the swarm's started children/topology and
+returns an error without clearing the persisted log. Errors identify the
+one-based event position, not an assumed SQLite sequence number.
+
+`config :genswarms, :startup_timeout_ms` sets the readiness/replay deadline
+(default 30,000 ms; positive values up to 50,000 ms). Child shutdown time is
+additional; a stuck handler can consume its supervisor shutdown grace period.
+Stopping a starting swarm cancels its outstanding request and startup caller.
+While starting, status returns `runtime_pending: true` and does not synchronously
+query child processes; empty runtime lists at this stage are not evidence that
+the configured nodes are absent. Native init exceptions, throws and exits become
+queryable error states rather than restart loops; their opaque error values are
+not copied into logs.
+
+This is object initialization and replay verification, not proof that an LLM
+client has accepted its first task, nor exactly-once recovery after host loss.
 
 Every swarm definition and dynamic mutation passes through the [IR](intermediate-representation.md) gate (`Genswarms.IR.Gate`): a config must translate to a valid `swarm.state` before any agent is spawned, and `add_agent`/`scale_agent_group` are bounded by the per-swarm policy. The IR is the pure-data model that validates, mutates, and can drive a swarm.
 
@@ -63,7 +73,7 @@ SwarmManager (single GenServer, tracks swarms: %{name => info})
    ▼
 Genswarms.AgentSupervisor (DynamicSupervisor)
    ├── AgentServer  (per agent, registered as {swarm_name, agent_name})
-   │      ├── Backend     (Local Port | Docker | SSH | Bwrap | Mock)
+   │      ├── Backend     (Local Port | tmux TUI | Docker | SSH | Bwrap | Mock)
    │      └── LogWatcher  (polls logs + .outbox/ for message routing)
    └── ObjectServer (per object, registered as {swarm_name, object_name})
 ```
@@ -147,7 +157,10 @@ The database runs in WAL mode (`PRAGMA journal_mode=WAL`) with a 5 s busy timeou
 The daemon's `daemon_loop/2` monitors `Genswarms.Supervisor`; if it goes `:DOWN`, the swarm is marked `crashed`. Otherwise, every 500 ms (the `@task_poll_interval`) it:
 
 1. `process_pending_tasks/1` — drains `SwarmRegistry.get_pending_tasks/1` and delivers each via `SwarmManager.send_task/3`, marking processed on success or leaving the task pending for retry (and logging) on failure.
-2. `process_pending_commands/1` — applies queued mutation commands (add/remove agent or object, add/remove topology edges, scale an agent group, fetch full config) and writes results back via `SwarmRegistry.mark_command_done/2`.
+2. `process_pending_commands/1` — applies queued mutation/control commands
+   (add/remove/restart agents, interrupt or inspect persistent sessions,
+   add/remove objects or topology edges, scale an agent group, fetch full
+   config) and writes results back via `SwarmRegistry.mark_command_done/2`.
 
 ### Task delivery paths
 
@@ -169,11 +182,39 @@ The daemon's `daemon_loop/2` monitors `Genswarms.Supervisor`; if it goes `:DOWN`
 | Apple container | OCI containers through Apple's `container` CLI on macOS / Apple silicon | `backend: {:apple_container, "<image>"}`; `container system start` first |
 | Bare metal (Colmena + NixOS) | Dedicated NixOS machines provisioned ahead of time, reached over SSH | `colmena apply` to provision, then `backend: {:ssh, "user@host"}` |
 | Bwrap | Bubblewrap sandboxes on a single NixOS host (10k+ scale) | `backend: :bwrap` |
-| Hybrid | Any mix of `:local`, `{:docker, …}`, `{:apple_container, …}`, `{:ssh, …}`, `:bwrap`, `:mock` in one swarm | per-agent `backend:` |
+| Tmux TUI | Persistent, human-attachable Codex/Claude/OpenCode panes; client may run on host or in a per-agent Docker/bwrap boundary | `backend: {:tmux, :codex, %{runner: :bwrap}}` |
+| Hybrid | Any mix of `:local`, `{:tmux, …}`, `{:docker, …}`, `{:apple_container, …}`, `{:ssh, …}`, `:bwrap`, `:mock` in one swarm | per-agent `backend:` |
 
 ### Docker (NixOS containers)
 
 Run many isolated agents on one machine using minimal NixOS containers that include only the tools declared via presets/tools. Containers are namespaced by swarm name (`szc-<swarm>-<agent>`), so multiple swarms run simultaneously without interference and pause/resume affects only the targeted swarm's containers.
+
+### Persistent TUI workers
+
+The tmux backend splits the terminal transport from execution. A trusted
+host-side tmux server owns the PTY, pane ID, scrollback, attach surface, and
+keystroke transport. The pane command is supplied by a runner:
+
+```text
+AgentServer / TmuxBackend
+          │ durable turn files + lifecycle events
+          ▼
+ host tmux pane (attachable)
+          │
+          ├── client process on host
+          ├── docker exec -it ──► per-agent persistent container
+          └── bwrap ────────────► per-agent copy-on-write sandbox
+                                  ├── CodexAdapter
+                                  ├── ClaudeAdapter
+                                  └── OpenCodeAdapter
+```
+
+The runner owns process/filesystem lifecycle and reports normalized metadata;
+the adapter owns client argv, resume semantics, readiness/blocked recognition,
+and the short path-based task nudge. Raw terminal capture remains diagnostic.
+Turn completion is durable filesystem state, not an inference from screen text.
+An orchestrator disconnect keeps the pane and runner alive, while explicit
+destroy removes both.
 
 ### Apple container
 

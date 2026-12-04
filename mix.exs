@@ -4,7 +4,7 @@ defmodule Genswarms.MixProject do
   def project do
     [
       app: :genswarms,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: "~> 1.14",
       elixirc_paths: elixirc_paths(Mix.env()),
       start_permanent: Mix.env() == :prod,
@@ -37,8 +37,6 @@ defmodule Genswarms.MixProject do
     [
       # Phoenix core (API only)
       {:phoenix, "~> 1.7.10"},
-      {:phoenix_live_reload, "~> 1.4", only: :dev},
-      {:phoenix_live_dashboard, "~> 0.8.2", only: :dev},
 
       # CORS support
       {:corsica, "~> 2.1"},
@@ -55,7 +53,10 @@ defmodule Genswarms.MixProject do
       {:bandit, "~> 1.0"},
 
       # SQLite for registry
-      {:exqlite, "~> 0.13"}
+      {:exqlite, "~> 0.13"},
+
+      # Property-based tests
+      {:stream_data, "~> 1.1", only: :test}
     ]
   end
 

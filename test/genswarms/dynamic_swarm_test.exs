@@ -83,6 +83,58 @@ defmodule Genswarms.DynamicSwarmTest do
     {:ok, swarm: swarm_name}
   end
 
+  test "an empty seed starts and accepts its first runtime agent" do
+    swarm = "empty-seed-#{System.unique_integer([:positive])}"
+    SwarmRegistry.clear_overlay(swarm)
+
+    config = %{
+      name: swarm,
+      agents: [],
+      objects: [%{name: :sink, handler: NoopHandler}],
+      topology: []
+    }
+
+    assert {:ok, ^swarm} = SwarmManager.start_from_config(config)
+
+    on_exit(fn ->
+      SwarmManager.stop(swarm)
+      SwarmRegistry.clear_overlay(swarm)
+    end)
+
+    assert {:ok, %{status: :running, config: %{agent_count: 0, object_count: 1}}} =
+             SwarmManager.status(swarm)
+
+    assert {:ok, :first} =
+             SwarmManager.add_agent(
+               swarm,
+               %{name: :first, backend: :mock},
+               connections: [:sink]
+             )
+
+    assert {:ok, %{config: %{agent_count: 1}}} = SwarmManager.status(swarm)
+    assert {:ok, [:sink]} = Router.get_connections(swarm, :first)
+  end
+
+  test "unknown lookup and scale names do not create atoms", %{swarm: swarm} do
+    name = "lookup_unknown_#{System.unique_integer([:positive])}"
+    assert {:error, _} = SwarmManager.remove_agent(swarm, name)
+    assert {:error, _} = SwarmManager.remove_object(swarm, name)
+    assert {:error, _} = SwarmManager.update_object_config(swarm, name, %{x: 1})
+    assert {:error, {:no_template, _}} = SwarmManager.scale_agent_group(swarm, name, 1)
+    assert_raise ArgumentError, fn -> String.to_existing_atom(name) end
+    assert_raise ArgumentError, fn -> String.to_existing_atom(name <> "_1") end
+  end
+
+  test "dynamic backend tuple cannot bypass the host-path policy", %{swarm: swarm} do
+    spec = %{name: :forbidden, backend: {:mock, %{extra_ro_binds: [{"/etc", "/etc"}]}}}
+
+    assert {:error, {:forbidden_config_keys, ["extra_ro_binds"]}} =
+             SwarmManager.add_agent(swarm, spec, persist: true)
+
+    assert Registry.lookup(Genswarms.AgentRegistry, {swarm, :forbidden}) == []
+    assert SwarmRegistry.load_overlay(swarm) == []
+  end
+
   describe "add_topology_edges/3" do
     test "adds edges to router and config", %{swarm: swarm} do
       :ok = SwarmManager.add_topology_edges(swarm, [{:sink, :alpha}])
@@ -97,6 +149,26 @@ defmodule Genswarms.DynamicSwarmTest do
     test "returns error for unknown swarm" do
       assert {:error, :swarm_not_found} =
                SwarmManager.add_topology_edges("nope", [{:a, :b}])
+    end
+
+    test "rejects edges to undeclared nodes and applies none of them", %{swarm: swarm} do
+      assert {:error, {:invalid_topology, [{:unknown_agent, :never_created}]}} =
+               SwarmManager.add_topology_edges(swarm, [{:sink, :alpha}, {:alpha, :never_created}])
+
+      {:ok, conns} = Router.get_connections(swarm, :sink)
+      refute :alpha in conns
+      assert {:ok, %{topology: [{:alpha, :sink}]}} = SwarmManager.get_full_config(swarm)
+    end
+
+    test "add_agent rejects connections to undeclared nodes", %{swarm: swarm} do
+      assert {:error, {:invalid_topology, [{:unknown_agent, :ghost}]}} =
+               SwarmManager.add_agent(swarm, %{name: :beta, backend: :mock},
+                 connections: [:sink],
+                 incoming: [:ghost]
+               )
+
+      assert [] = Registry.lookup(Genswarms.AgentRegistry, {swarm, :beta})
+      assert {:ok, %{topology: [{:alpha, :sink}]}} = SwarmManager.get_full_config(swarm)
     end
   end
 
@@ -213,21 +285,41 @@ defmodule Genswarms.DynamicSwarmTest do
       end
 
       # Bare :alpha is gone
+      assert :ok = wait_unregistered(swarm, :alpha)
       assert [] = Registry.lookup(Genswarms.AgentRegistry, {swarm, :alpha})
     end
 
     test "scales down by removing extras", %{swarm: swarm} do
       {:ok, _} = SwarmManager.scale_agent_group(swarm, :alpha, 5)
 
+      removed_pids =
+        for name <- [:alpha_3, :alpha_4, :alpha_5] do
+          [{pid, _}] = Registry.lookup(Genswarms.AgentRegistry, {swarm, name})
+          pid
+        end
+
       {:ok, %{added: added, removed: removed}} =
         SwarmManager.scale_agent_group(swarm, :alpha, 2)
 
       assert added == []
       assert Enum.sort(removed) == [:alpha_3, :alpha_4, :alpha_5]
+      assert Enum.all?(removed_pids, &(not Process.alive?(&1)))
 
       for name <- [:alpha_3, :alpha_4, :alpha_5] do
+        # Child termination is synchronous; Registry processes its DOWN separately.
+        assert :ok = wait_unregistered(swarm, name)
         assert [] = Registry.lookup(Genswarms.AgentRegistry, {swarm, name})
       end
+    end
+
+    test "replicas skip template edges to nodes the same scale removed", %{swarm: swarm} do
+      :ok = SwarmManager.add_topology_edges(swarm, [{:alpha, :alpha}])
+
+      assert {:ok, %{added: [:alpha_1, :alpha_2], removed: [:alpha], failed: []}} =
+               SwarmManager.scale_agent_group(swarm, :alpha, 2)
+
+      {:ok, config} = SwarmManager.get_full_config(swarm)
+      assert Enum.sort(config.topology) == [{:alpha_1, :sink}, {:alpha_2, :sink}]
     end
 
     test "returns error if no template exists", %{swarm: swarm} do
@@ -306,6 +398,35 @@ defmodule Genswarms.DynamicSwarmTest do
   end
 
   describe "overlay replay on swarm restart" do
+    test "persisted tuple backend and literal config survive a runtime restart", %{swarm: swarm} do
+      {:ok, seed} = SwarmManager.get_full_config(swarm)
+      script = ["~literal", "second"]
+      config = %{"label" => "~not-an-atom", "pair" => {:ok, "value"}}
+
+      assert {:ok, :durable} =
+               SwarmManager.add_agent(
+                 swarm,
+                 %{name: :durable, backend: {:mock, %{script: script}}, config: config},
+                 persist: true
+               )
+
+      # First prove the database payload itself; otherwise a broken replay can
+      # crash the shared manager and obscure the actual serialization failure.
+      assert [{:add_agent, %{backend: {:mock, %{script: ^script}}, config: ^config}}] =
+               SwarmRegistry.load_overlay(swarm)
+
+      assert {:ok, _} = SwarmManager.stop(swarm)
+      assert :ok = wait_unregistered(swarm, :durable)
+      assert {:ok, ^swarm} = SwarmManager.start_from_config(seed)
+
+      assert {:ok, restored} = SwarmManager.get_full_config(swarm)
+      spec = Enum.find(restored.agents, &(&1.name == :durable))
+      assert spec.backend == {:mock, %{script: script}}
+      assert spec.config == config
+      [{pid, _}] = Registry.lookup(Genswarms.AgentRegistry, {swarm, :durable})
+      assert :sys.get_state(pid).backend_ref.script == script
+    end
+
     test "persisted agents are restored after stop+start" do
       swarm_name = "replay-test-#{System.unique_integer([:positive])}"
       SwarmRegistry.clear_overlay(swarm_name)
@@ -360,9 +481,7 @@ defmodule Genswarms.DynamicSwarmTest do
         )
 
       {:ok, :probe} =
-        SwarmManager.update_object_config(swarm_name, :probe, %{registry: %{a: 1}},
-          persist: true
-        )
+        SwarmManager.update_object_config(swarm_name, :probe, %{registry: %{a: 1}}, persist: true)
 
       {:ok, _} = SwarmManager.stop(swarm_name)
       {:ok, ^swarm_name} = SwarmManager.start_from_config(config)
@@ -432,7 +551,8 @@ defmodule Genswarms.DynamicSwarmTest do
       {:ok, ^swarm_name} = SwarmManager.start_from_config(config)
 
       # patch the SEED incarnation (this one may prefold at boot) …
-      {:ok, :probe} = SwarmManager.update_object_config(swarm_name, :probe, %{n: 1}, persist: true)
+      {:ok, :probe} =
+        SwarmManager.update_object_config(swarm_name, :probe, %{n: 1}, persist: true)
 
       # … then remove it and re-add a NEW incarnation, and patch THAT one.
       :ok = SwarmManager.remove_object(swarm_name, :probe, persist: true)
@@ -444,7 +564,8 @@ defmodule Genswarms.DynamicSwarmTest do
           persist: true
         )
 
-      {:ok, :probe} = SwarmManager.update_object_config(swarm_name, :probe, %{n: 2}, persist: true)
+      {:ok, :probe} =
+        SwarmManager.update_object_config(swarm_name, :probe, %{n: 2}, persist: true)
 
       {:ok, _} = SwarmManager.stop(swarm_name)
       {:ok, ^swarm_name} = SwarmManager.start_from_config(config)
@@ -515,5 +636,25 @@ defmodule Genswarms.DynamicSwarmTest do
       SwarmManager.stop(swarm_name)
       SwarmRegistry.clear_overlay(swarm_name)
     end
+  end
+
+  test "a duplicated seed edge is removed from manager and router together" do
+    swarm = "dup-edge-#{System.unique_integer([:positive])}"
+
+    {:ok, ^swarm} =
+      SwarmManager.start_from_config(%{
+        name: swarm,
+        agents: [%{name: :alpha, backend: :mock}],
+        objects: [%{name: :sink, handler: NoopHandler}],
+        topology: [{:alpha, :sink}, {:alpha, :sink}]
+      })
+
+    on_exit(fn -> SwarmManager.stop(swarm) end)
+
+    :ok = SwarmManager.remove_topology_edges(swarm, [{:alpha, :sink}])
+
+    {:ok, config} = SwarmManager.get_full_config(swarm)
+    assert config.topology == []
+    assert {:ok, %{}} == Router.get_topology(swarm)
   end
 end

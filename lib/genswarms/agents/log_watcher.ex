@@ -6,7 +6,7 @@ defmodule Genswarms.Agents.LogWatcher do
   use GenServer
   require Logger
 
-  alias Genswarms.Agents.Ask
+  alias Genswarms.Agents.{Ask, WorkspaceFS}
   alias Genswarms.Routing.Router
   alias Genswarms.Observability.LogStore
 
@@ -95,17 +95,16 @@ defmodule Genswarms.Agents.LogWatcher do
   defp process_log_file(file_path, state) do
     last_pos = Map.get(state.last_positions, file_path, 0)
 
-    case File.stat(file_path) do
-      {:ok, %{size: size}} when size > last_pos ->
-        case File.read(file_path) do
-          {:ok, content} ->
-            new_content = binary_part(content, last_pos, size - last_pos)
-
+    # The sandbox can write the logs dir: only ever read real regular files.
+    case File.lstat(file_path) do
+      {:ok, %{type: :regular, size: size}} when size > last_pos ->
+        case read_from(file_path, last_pos, size - last_pos) do
+          {:ok, new_content} ->
             # Parse and log conversation entries
             log_conversation_entries(new_content, state)
 
             # Parse swarm messages for routing.
-            messages = parse_swarm_messages(new_content)
+            messages = parse_swarm_messages(new_content, state)
 
             # Deduplication is already handled by position tracking — we only
             # ever read content past last_pos, so each message is seen once. The
@@ -114,10 +113,27 @@ defmodule Genswarms.Agents.LogWatcher do
             # unbounded per-agent memory leak (audit finding 32). Just route.
             Enum.each(messages, fn msg -> route_message(msg, state) end)
 
-            %{state | last_positions: Map.put(state.last_positions, file_path, size)}
+            new_pos = last_pos + byte_size(new_content)
+            %{state | last_positions: Map.put(state.last_positions, file_path, new_pos)}
+
+          :eof ->
+            # File was truncated between stat and pread; reset offset so the
+            # next poll reads from the beginning.
+            %{state | last_positions: Map.put(state.last_positions, file_path, 0)}
 
           {:error, _} ->
             state
+        end
+
+      {:ok, %{type: :regular, size: size}} when size < last_pos ->
+        # File was truncated or rotated in place; reset offset to 0 and read
+        # any content already written from the start of the new file.
+        reset_state = %{state | last_positions: Map.put(state.last_positions, file_path, 0)}
+
+        if size > 0 do
+          process_log_file(file_path, reset_state)
+        else
+          reset_state
         end
 
       _ ->
@@ -125,13 +141,27 @@ defmodule Genswarms.Agents.LogWatcher do
     end
   end
 
-  defp parse_swarm_messages(content) do
+  defp read_from(file_path, offset, length) do
+    case WorkspaceFS.open_regular(file_path) do
+      {:ok, fd, _info} ->
+        try do
+          :file.pread(fd, offset, length)
+        after
+          :file.close(fd)
+        end
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp parse_swarm_messages(content, state) do
     # Match RES: entries containing SWARM_MSG
     res_blocks =
       ~r/\] RES: (.*?)(?=\n\[\d{4}-|\z)/s
       |> Regex.scan(content)
 
-    messages = Enum.flat_map(res_blocks, fn [_, res] -> parse_msg_block(res) end)
+    messages = Enum.flat_map(res_blocks, fn [_, res] -> parse_msg_block(res, state) end)
 
     # Debug: log if we found multiple messages
     if length(messages) > 1 do
@@ -141,13 +171,20 @@ defmodule Genswarms.Agents.LogWatcher do
     messages
   end
 
-  defp parse_msg_block(content) do
+  defp parse_msg_block(content, state) do
     # Match SWARM_MSG blocks - newline after START is optional
     sends =
       ~r/<<SWARM_MSG:TO=([a-zA-Z_][a-zA-Z0-9_]*):START>>\n?(.*?)<<SWARM_MSG:END>>/s
       |> Regex.scan(content)
-      |> Enum.map(fn [_, to, msg] ->
-        %{type: :send, to: String.to_atom(to), content: String.trim(msg)}
+      |> Enum.flat_map(fn [_, to, msg] ->
+        case target_atom(to) do
+          {:ok, target} ->
+            [%{type: :send, to: target, content: String.trim(msg)}]
+
+          :error ->
+            warn_unknown_target(to, state)
+            []
+        end
       end)
 
     broadcasts =
@@ -156,6 +193,20 @@ defmodule Genswarms.Agents.LogWatcher do
       |> Enum.map(fn [_, msg] -> %{type: :broadcast, content: String.trim(msg)} end)
 
     sends ++ broadcasts
+  end
+
+  # Sandbox-controlled names must never create atoms: atoms are not garbage
+  # collected, and the VM's atom table is finite. Configured targets already exist.
+  defp target_atom(name) do
+    {:ok, String.to_existing_atom(name)}
+  rescue
+    ArgumentError -> :error
+  end
+
+  defp warn_unknown_target(name, state) do
+    Logger.warning(
+      "[#{state.swarm_name}/#{state.agent_name}] Dropping unknown target: #{inspect(String.slice(name, 0, 100))}"
+    )
   end
 
   defp route_message(%{type: :send, to: to, content: content}, state) do
@@ -294,31 +345,30 @@ defmodule Genswarms.Agents.LogWatcher do
     workspace = Map.get(state, :workspace)
 
     if workspace do
-      outbox_dir = Path.join(Path.expand(workspace), ".outbox")
-      do_drain_outbox(outbox_dir, state)
+      do_drain_outbox(workspace, state)
     else
       {[], state}
     end
   end
 
-  defp do_drain_outbox(outbox_dir, state) do
-    case File.ls(outbox_dir) do
-      {:ok, files} ->
-        targets =
-          files
-          |> Enum.filter(&String.ends_with?(&1, ".json"))
-          |> Enum.sort()
-          |> Enum.flat_map(fn filename ->
-            case process_outbox_file(Path.join(outbox_dir, filename), state) do
-              {:routed, target} -> [target]
-              _ -> []
-            end
-          end)
+  # The agent owns .outbox: never list, read or delete through its links.
+  defp do_drain_outbox(workspace, state) do
+    with {:ok, outbox_dir} <- WorkspaceFS.dir(workspace, ".outbox"),
+         {:ok, files} <- File.ls(outbox_dir) do
+      targets =
+        files
+        |> Enum.filter(&String.ends_with?(&1, ".json"))
+        |> Enum.sort()
+        |> Enum.flat_map(fn filename ->
+          case process_outbox_file(workspace, filename, state) do
+            {:routed, target} -> [target]
+            _ -> []
+          end
+        end)
 
-        {targets, state}
-
-      {:error, _} ->
-        {[], state}
+      {targets, state}
+    else
+      _ -> {[], state}
     end
   end
 
@@ -327,8 +377,13 @@ defmodule Genswarms.Agents.LogWatcher do
   # just completed; :ok otherwise. Binary guards on to/content/corr: these
   # values come from inside the agent sandbox, and a non-binary would
   # otherwise crash the Router (String.slice on a map) or mint garbage atoms.
-  defp process_outbox_file(file_path, state) do
-    case File.read(file_path) do
+  defp process_outbox_file(workspace, filename, state) do
+    rel = Path.join(".outbox", filename)
+
+    # Each branch deletes after dispatch (a crash re-sends, never loses).
+    rm = fn -> WorkspaceFS.rm_regular(workspace, rel) end
+
+    case WorkspaceFS.read_regular(Path.join(Path.expand(workspace), rel)) do
       {:ok, content} ->
         case Jason.decode(content) do
           # Synchronous ask (swarm-msg ask): carries a reply_to correlation id.
@@ -344,23 +399,39 @@ defmodule Genswarms.Agents.LogWatcher do
           {:ok, %{"to" => to, "content" => msg, "reply_to" => corr}}
           when is_binary(to) and is_binary(msg) and not is_nil(corr) ->
             if Ask.valid_correlation_id?(corr) do
-              Logger.info("[#{state.swarm_name}/#{state.agent_name}] Outbox ask → #{to}")
-              Router.ask(state.swarm_name, state.agent_name, String.to_atom(to), msg, corr)
+              case target_atom(to) do
+                {:ok, target} ->
+                  Logger.info("[#{state.swarm_name}/#{state.agent_name}] Outbox ask → #{target}")
+                  Router.ask(state.swarm_name, state.agent_name, target, msg, corr)
+
+                :error ->
+                  warn_unknown_target(to, state)
+                  Router.reject_ask(state.swarm_name, state.agent_name, corr, to)
+              end
             else
               Logger.warning(
                 "[#{state.swarm_name}/#{state.agent_name}] Dropping ask with invalid correlation id"
               )
             end
 
-            File.rm(file_path)
+            rm.()
             :ok
 
           {:ok, %{"to" => to, "content" => msg}} when is_binary(to) and is_binary(msg) ->
-            Logger.info("[#{state.swarm_name}/#{state.agent_name}] Outbox → #{to}")
-            target = String.to_atom(to)
-            Router.route(state.swarm_name, state.agent_name, target, msg)
-            File.rm(file_path)
-            {:routed, target}
+            result =
+              case target_atom(to) do
+                {:ok, target} ->
+                  Logger.info("[#{state.swarm_name}/#{state.agent_name}] Outbox → #{target}")
+                  Router.route(state.swarm_name, state.agent_name, target, msg)
+                  {:routed, target}
+
+                :error ->
+                  warn_unknown_target(to, state)
+                  :ok
+              end
+
+            rm.()
+            result
 
           {:ok, %{"broadcast" => true, "content" => msg}} when is_binary(msg) ->
             Logger.info("[#{state.swarm_name}/#{state.agent_name}] Outbox broadcast")
@@ -368,15 +439,15 @@ defmodule Genswarms.Agents.LogWatcher do
             # so it counts as an explicit send for auto-delivery suppression
             # (the :__broadcast__ wildcard the AgentServer checks).
             Router.broadcast(state.swarm_name, state.agent_name, msg)
-            File.rm(file_path)
+            rm.()
             {:routed, :__broadcast__}
 
           _ ->
             Logger.warning(
-              "[#{state.swarm_name}/#{state.agent_name}] Invalid outbox file: #{Path.basename(file_path)}"
+              "[#{state.swarm_name}/#{state.agent_name}] Invalid outbox file: #{filename}"
             )
 
-            File.rm(file_path)
+            rm.()
             :ok
         end
 

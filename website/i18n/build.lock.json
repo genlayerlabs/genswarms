@@ -1,0 +1,57 @@
+{
+ "_about": "Written by `node website/build.mjs` after a successful build; `--check` (CI, deploy) refuses when the English source, a translation or a built file no longer matches it.",
+ "source": "6a740b34f33178c48682e77f4529e5c25a9c34302ab2fa0a7abbbdc6205cf1ff",
+ "i18n": {
+  "en.json": "d7a97e267bc2868150d45879a036fd6fd7e2f3d5e861552787e25298625e0fff",
+  "es.json": "6a395030583b961285603da81527f3d656679df71a8c551d7c299dfa3714247c",
+  "ko.json": "976e0b0c31737eb499c28d3f0f7e79131f34b9917d768383febe94353d9eaf28",
+  "zh.json": "1a852ffbf798d20d212839c87eae8d0d7390a464af1af18d03d8176085b2efa1",
+  "ru.json": "0d91364c8c037f01b3283499b64bbddd65810bdd2ee7129d02bb1df1c958195a",
+  "tr.json": "9443f4268c432fdc54d48cc46d6efcf7d474d6305ca8be7feca585b6994656a3"
+ },
+ "outputs": {
+  "index.html": "da8bf4954fa7ffb016998dfee9f485c9d1655976a68e98dddc0ceff9c3eb5ad2",
+  "es/index.html": "c0b1daef4d739d1e8dd5f84328eb5b48b49b7b45976e6c3871a0763fe7c20160",
+  "ko/index.html": "ac80efd08fbca14a01b1e00130511eb7c66965f25fd453c6068ea152f530fbf5",
+  "zh/index.html": "790da775ce50a075b2fb3a855eacbf56145e723be8cf37f1f7d1bc505fa84b05",
+  "ru/index.html": "b73de936e43e44659bc97ec0269d6187966125c09fb5df18399f061e5332e59f",
+  "tr/index.html": "903fc12cd6ba6d5ff71411cd13672d48b0398c38df70e54b37f435f7ce4a3c60",
+  "404.html": "7beeadba2b9c186f07053f9cffde1a46de726ba1a6d165c9224189fd9ed88200",
+  "sitemap.xml": "e76a9d5d50845fbf190cd934f8527368861b2e0cb6a442da44a6d0aa8df8b023",
+  "llms.txt": "001fad65364fef111475b284facd760455f0ae2b9d0fcc1a56b11d9a7dc60e6c"
+ },
+ "lastmod": {
+  "index.html": "2026-10-03",
+  "es/index.html": "2026-09-29",
+  "ko/index.html": "2026-09-29",
+  "zh/index.html": "2026-10-03",
+  "ru/index.html": "2026-09-29",
+  "tr/index.html": "2026-09-29"
+ },
+ "og": {
+  "en": {
+   "image": "og-image.png",
+   "source": "a1a282785b27389a432eb8c8985cb197492a6d5e20104d38a543265a5e2501bc"
+  },
+  "es": {
+   "image": "og-es.png",
+   "source": "f46f60d5207d638fb0b23cc2be1cd9d18aa38f3fffcd84e802f36b94e36018ab"
+  },
+  "ko": {
+   "image": "og-ko.png",
+   "source": "08a4e452a7af99f24a5fc92d185a4381e3e233ba9aa768aaab5a8f4eb4b45315"
+  },
+  "zh": {
+   "image": "og-zh.png",
+   "source": "19c35623dcdb320838673f2f5a589f6c9959cd88be5557e0631154809d62be93"
+  },
+  "ru": {
+   "image": "og-ru.png",
+   "source": "d3a6075139fb0902e4db8701456779dfb5451dd864993ce2675268042b8f1513"
+  },
+  "tr": {
+   "image": "og-tr.png",
+   "source": "2a55cd45eb8fa98629af96ba7791d4a6f71c0927bedeab910077f3ec18308074"
+  }
+ }
+}

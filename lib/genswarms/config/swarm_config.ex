@@ -72,6 +72,8 @@ defmodule Genswarms.Config.SwarmConfig do
   - `{:apple_container, image, opts}` - Apple `container` with options
   - `{:ssh, "user@host"}` - SSH connection
   - `{:ssh, "user@host", opts}` - SSH with options (key_path, etc.)
+  - `{:tmux, :codex | :claude | :opencode}` - Persistent interactive TUI
+  - `{:tmux, client, opts}` - Persistent TUI with client/tmux options
 
   ## Tool Presets (from nix/tool-presets.nix)
 
@@ -118,6 +120,8 @@ defmodule Genswarms.Config.SwarmConfig do
           | {:docker, String.t(), map()}
           | {:ssh, String.t()}
           | {:ssh, String.t(), map()}
+          | {:tmux, atom() | String.t()}
+          | {:tmux, atom() | String.t(), map()}
 
   @type agent_config :: %{
           required(:name) => String.t() | atom(),
@@ -152,7 +156,17 @@ defmodule Genswarms.Config.SwarmConfig do
                           memory_limit cpu_shares tasks_max subzeroclaw_path presets network
                           max_turns store extra_store_paths seccomp env volumes cmd container_name
                           subzeroclaw_src cpu_limit memory_swap pids_limit request_extra
-                          compact_extra endpoint api_key model privilege_mode nice proc_mount)a
+                          compact_extra endpoint api_key model privilege_mode nice proc_mount
+                          client tmux_socket tmux_executable executable args approval_policy sandbox
+                          permission_mode effort dangerously_bypass auto_approve poll_interval_ms
+                          ready_quiet_ms history_lines history_limit cols rows max_reply_bytes
+                          resume quiet_ready_fallback state_lines runner image docker_executable
+                          bwrap_executable xargs_executable state_dir client_source pass_env runner_env
+                          keepalive_command client_store_paths nix_store_executable submit_delay_ms
+                          submission_context_lines submit_retry_after_ms submit_max_attempts
+                          submit_check_max_errors receipt_reminder_after_ms max_receipt_reminders
+                          resume_recovered_after_ms script port key_path nixos remote_skills_dir
+                          remote_user silently_accept_hosts password)a
 
   @type topology_edge :: {atom(), atom()}
 
@@ -170,18 +184,21 @@ defmodule Genswarms.Config.SwarmConfig do
   Parses and validates a swarm configuration map.
   """
   @spec parse(map()) :: {:ok, t()} | {:error, term()}
-  def parse(config) when is_map(config) do
+  def parse(config), do: parse_with_names(config, &normalize_name/1)
+
+  defp parse_with_names(config, normalize) when is_map(config) do
     with {:ok, name} <- validate_name(config),
          {:ok, agents} <- validate_agents(config),
          {:ok, objects} <- validate_objects(config),
+         :ok <- validate_unique_names(agents ++ objects),
          {:ok, topology} <- validate_topology(config, agents, objects),
          {:ok, options} <- validate_options(config) do
       {:ok,
        %__MODULE__{
          name: name,
-         agents: normalize_agents(agents),
-         objects: normalize_objects(objects),
-         topology: normalize_topology(topology),
+         agents: normalize_agents(agents, normalize),
+         objects: normalize_objects(objects, normalize),
+         topology: normalize_topology(topology, normalize),
          skills_base_dir: Map.get(config, :skills_base_dir),
          created_at: DateTime.utc_now(),
          options: options
@@ -189,7 +206,49 @@ defmodule Genswarms.Config.SwarmConfig do
     end
   end
 
-  def parse(_), do: {:error, :invalid_config_format}
+  defp parse_with_names(_, _), do: {:error, :invalid_config_format}
+
+  @doc "Validates a request before admitting its declared names under the VM name policy."
+  def parse_request(config, opts \\ []) do
+    with {:ok, validated} <- parse_with_names(config, &Function.identity/1),
+         :ok <-
+           Genswarms.Config.RequestNames.admit(
+             Enum.map(validated.agents ++ validated.objects, & &1.name),
+             opts
+           ) do
+      if Keyword.get(opts, :allocate, true), do: parse_existing(validated), else: {:ok, validated}
+    end
+  rescue
+    _ -> {:error, :invalid_config_format}
+  end
+
+  @doc "Parses request configuration using existing node names only. Local files may declare new names."
+  def parse_existing(config) when is_map(config) do
+    config
+    |> Map.update(:agents, nil, &existing_specs/1)
+    |> Map.update(:objects, [], &existing_specs/1)
+    |> Map.update(
+      :topology,
+      [],
+      &Enum.map(&1, fn
+        {from, to} -> {existing_name!(from), existing_name!(to)}
+        edge -> edge
+      end)
+    )
+    |> parse()
+  rescue
+    ArgumentError -> {:error, :unknown_name}
+    _ -> {:error, :invalid_config_format}
+  end
+
+  def parse_existing(_), do: {:error, :invalid_config_format}
+
+  defp existing_specs(specs) do
+    Enum.map(specs, fn spec -> Map.update!(spec, :name, &existing_name!/1) end)
+  end
+
+  defp existing_name!(name) when is_atom(name), do: name
+  defp existing_name!(name) when is_binary(name), do: String.to_existing_atom(name)
 
   @doc """
   Builds an adjacency map from the topology edges.
@@ -229,8 +288,14 @@ defmodule Genswarms.Config.SwarmConfig do
   def backend_module({:docker, _, _}), do: Genswarms.Backends.DockerBackend
   def backend_module({:ssh, _}), do: Genswarms.Backends.SSHBackend
   def backend_module({:ssh, _, _}), do: Genswarms.Backends.SSHBackend
+  def backend_module({:tmux, _}), do: Genswarms.Backends.TmuxBackend
+  def backend_module({:tmux, _, _}), do: Genswarms.Backends.TmuxBackend
   def backend_module(:mock), do: Genswarms.Backends.MockBackend
   def backend_module({:mock, _}), do: Genswarms.Backends.MockBackend
+
+  @doc "Returns whether a backend configuration is supported, without starting it."
+  @spec valid_backend?(term()) :: boolean()
+  def valid_backend?(backend), do: validate_backend(backend) == :ok
 
   @doc """
   Gets the backend configuration from the backend spec.
@@ -249,6 +314,8 @@ defmodule Genswarms.Config.SwarmConfig do
   def backend_config({:mock, opts}), do: opts
   def backend_config({:ssh, host}), do: %{host: host}
   def backend_config({:ssh, host, opts}), do: Map.merge(%{host: host}, opts)
+  def backend_config({:tmux, client}), do: %{client: client}
+  def backend_config({:tmux, client, opts}), do: Map.put(opts, :client, client)
 
   @doc """
   Backend-specific keys that should be split out of an agent's domain config.
@@ -333,7 +400,7 @@ defmodule Genswarms.Config.SwarmConfig do
   defp validate_name(%{name: name}) when is_atom(name), do: {:ok, Atom.to_string(name)}
   defp validate_name(_), do: {:error, :missing_name}
 
-  defp validate_agents(%{agents: agents}) when is_list(agents) and length(agents) > 0 do
+  defp validate_agents(%{agents: agents}) when is_list(agents) do
     results = Enum.map(agents, &validate_agent/1)
     errors = Enum.filter(results, &match?({:error, _}, &1))
 
@@ -349,6 +416,7 @@ defmodule Genswarms.Config.SwarmConfig do
        when (is_binary(name) or is_atom(name)) and name != "" do
     with :ok <- validate_agent_name(name),
          :ok <- validate_backend(backend),
+         :ok <- validate_network(agent),
          :ok <- validate_skills(agent),
          :ok <- validate_tools(agent),
          :ok <- validate_presets(agent) do
@@ -360,6 +428,7 @@ defmodule Genswarms.Config.SwarmConfig do
   defp validate_agent(%{name: name} = agent)
        when (is_binary(name) or is_atom(name)) and name != "" do
     with :ok <- validate_agent_name(name),
+         :ok <- validate_network(agent),
          :ok <- validate_skills(agent),
          :ok <- validate_tools(agent),
          :ok <- validate_presets(agent) do
@@ -396,12 +465,111 @@ defmodule Genswarms.Config.SwarmConfig do
 
   defp validate_backend({:ssh, host}) when is_binary(host), do: :ok
   defp validate_backend({:ssh, host, opts}) when is_binary(host) and is_map(opts), do: :ok
+  defp validate_backend({:tmux, client}), do: validate_tmux(client, %{})
+
+  defp validate_backend({:tmux, client, opts}) when is_map(opts),
+    do: validate_tmux(client, opts)
+
   defp validate_backend(:mock), do: :ok
   defp validate_backend({:mock, opts}) when is_map(opts), do: :ok
   defp validate_backend(backend), do: {:error, {:invalid_backend, backend}}
 
+  # `network` is a mode (open / none / isolated) or, for docker, Apple container
+  # and tmux runners, a network name. A near-miss of a reserved word ("Isolated",
+  # :NONE) would be read as a network name or ignored — an open network — so it
+  # is rejected. bwrap (the default backend) only honours open/isolated; any other
+  # value there would silently mean open, so it is rejected too. Checked on the
+  # backend options and the agent config, which overrides them at start.
+  @network_modes ~w(open none isolated)
+  @bwrap_networks [nil, :open, "open", :isolated, "isolated"]
+
+  defp validate_network(node) do
+    backend = Map.get(node, :backend, :bwrap)
+    bwrap? = backend == :bwrap or match?({:bwrap, _}, backend)
+
+    [backend_config(backend), Map.get(node, :config)]
+    |> Enum.filter(&(is_map(&1) and Map.has_key?(&1, :network)))
+    |> Enum.map(& &1.network)
+    |> Enum.find(
+      &(near_miss_network?(&1) or (bwrap? and &1 not in @bwrap_networks) or
+          (unsandboxed?(backend) and &1 in [:isolated, "isolated"]))
+    )
+    |> case do
+      nil -> :ok
+      value -> {:error, {:invalid_network, value}}
+    end
+  end
+
+  # These backends run the agent with the host's network and cannot isolate it;
+  # accepting `:isolated` would silently mean open (fail closed instead).
+  defp unsandboxed?(:local), do: true
+  defp unsandboxed?({:local, _}), do: true
+  defp unsandboxed?({:ssh, _}), do: true
+  defp unsandboxed?({:ssh, _, _}), do: true
+  defp unsandboxed?(_), do: false
+
+  defp near_miss_network?(value) when is_atom(value),
+    do: near_miss_network?(Atom.to_string(value))
+
+  defp near_miss_network?(value) when is_binary(value),
+    do: value not in @network_modes and String.downcase(String.trim(value)) in @network_modes
+
+  defp near_miss_network?(_), do: false
+
+  # Names are compared as strings so :a and "a" collide.
+  defp validate_unique_names(nodes) do
+    names = Enum.map(nodes, &to_string(&1.name))
+
+    case names -- Enum.uniq(names) do
+      [] -> :ok
+      [duplicate | _] -> {:error, {:duplicate_name, duplicate}}
+    end
+  end
+
+  defp validate_tmux_client(client) do
+    if Genswarms.Backends.Tmux.Adapters.known_client?(client),
+      do: :ok,
+      else: {:error, {:unsupported_tmux_client, client}}
+  end
+
+  defp validate_tmux(client, opts) do
+    with :ok <- validate_tmux_client(client),
+         :ok <- validate_tmux_runner(Map.get(opts, :runner, Map.get(opts, "runner"))),
+         :ok <-
+           validate_tmux_client_source(
+             Map.get(opts, :client_source, Map.get(opts, "client_source"))
+           ) do
+      :ok
+    end
+  end
+
+  defp validate_tmux_runner(nil), do: :ok
+
+  defp validate_tmux_runner(runner) do
+    if Genswarms.Backends.Tmux.Runners.known?(runner),
+      do: :ok,
+      else: {:error, {:unsupported_tmux_runner, runner}}
+  end
+
+  defp validate_tmux_client_source(value)
+       when value in [nil, :runtime, "runtime", :host_nix, "host_nix", "host-nix"],
+       do: :ok
+
+  defp validate_tmux_client_source(value),
+    do: {:error, {:unsupported_client_source, value}}
+
   defp validate_skills(%{skills: skills}) when is_list(skills) do
-    if Enum.all?(skills, &is_binary/1) do
+    if Enum.all?(skills, fn
+         skill when is_binary(skill) ->
+           true
+
+         %{"name" => name, "content" => content} when is_binary(name) and is_binary(content) ->
+           name != "" and name not in [".", ".."] and Path.basename(name) == name and
+             not String.contains?(name, ["/", "\\", <<0>>])
+
+         _ ->
+           false
+       end) do
       :ok
     else
       {:error, :invalid_skills_format}
@@ -442,8 +610,8 @@ defmodule Genswarms.Config.SwarmConfig do
 
   defp validate_topology(%{topology: topology}, agents, objects) when is_list(topology) do
     # Combine agent and object names for topology validation
-    agent_names = Enum.map(agents, fn %{name: name} -> normalize_name(name) end) |> MapSet.new()
-    object_names = Enum.map(objects, fn %{name: name} -> normalize_name(name) end) |> MapSet.new()
+    agent_names = Enum.map(agents, fn %{name: name} -> to_string(name) end) |> MapSet.new()
+    object_names = Enum.map(objects, fn %{name: name} -> to_string(name) end) |> MapSet.new()
     all_names = MapSet.union(agent_names, object_names)
 
     errors =
@@ -466,8 +634,8 @@ defmodule Genswarms.Config.SwarmConfig do
 
   defp validate_edge({from, to}, agent_names, _idx)
        when (is_atom(from) or is_binary(from)) and (is_atom(to) or is_binary(to)) do
-    from_name = normalize_name(from)
-    to_name = normalize_name(to)
+    from_name = to_string(from)
+    to_name = to_string(to)
 
     cond do
       not MapSet.member?(agent_names, from_name) ->
@@ -506,7 +674,7 @@ defmodule Genswarms.Config.SwarmConfig do
     # Verify handler module exists and implements the behaviour
     if Code.ensure_loaded?(handler) do
       if function_exported?(handler, :init, 1) and function_exported?(handler, :handle_message, 3) do
-        {:ok, object}
+        validate_object_config(handler, object)
       else
         {:error, {:invalid_handler, handler, "must implement init/1 and handle_message/3"}}
       end
@@ -515,7 +683,6 @@ defmodule Genswarms.Config.SwarmConfig do
       {:ok, object}
     end
   end
-
 
   # Notarized package handler (gsp design §14.3): a ref map the Packages.Loader
   # resolves fail-closed at object start. Validated structurally here; the
@@ -534,38 +701,54 @@ defmodule Genswarms.Config.SwarmConfig do
       {:error, {:invalid_handler_ref, handler}}
     end
   end
+
   # Docker/SSH object with backend (no handler required)
   defp validate_object(%{name: name, backend: backend} = object)
        when (is_binary(name) or is_atom(name)) and name != "" do
-    case validate_backend(backend) do
-      :ok -> {:ok, object}
-      error -> error
+    with :ok <- validate_backend(backend),
+         :ok <- validate_network(%{backend: backend}) do
+      {:ok, object}
     end
   end
 
   defp validate_object(_), do: {:error, :invalid_object_config}
 
+  # Handlers may validate their own config up front (optional
+  # `validate_config/1`), so `config validate` catches what init/1 would reject.
+  defp validate_object_config(handler, object) do
+    if function_exported?(handler, :validate_config, 1) do
+      case handler.validate_config(Map.get(object, :config, %{})) do
+        {:ok, _} -> {:ok, object}
+        {:error, reason} -> {:error, {:invalid_object_config, object.name, reason}}
+      end
+    else
+      {:ok, object}
+    end
+  end
+
   defp normalize_name(name) when is_atom(name), do: name
   defp normalize_name(name) when is_binary(name), do: String.to_atom(name)
 
-  defp normalize_agents(agents) do
+  defp normalize_agents(agents, normalize) do
     Enum.map(agents, fn agent ->
       agent
-      |> Map.update!(:name, &normalize_name/1)
+      |> Map.update!(:name, normalize)
       # Default to bwrap for 10k+ scale
       |> Map.put_new(:backend, :bwrap)
     end)
   end
 
-  defp normalize_topology(topology) do
-    Enum.map(topology, fn {from, to} ->
-      {normalize_name(from), normalize_name(to)}
-    end)
+  defp normalize_topology(topology, normalize) do
+    # An edge listed twice is one edge; duplicates would let the manager and
+    # the router disagree after a single remove.
+    topology
+    |> Enum.map(fn {from, to} -> {normalize.(from), normalize.(to)} end)
+    |> Enum.uniq()
   end
 
-  defp normalize_objects(objects) do
+  defp normalize_objects(objects, normalize) do
     Enum.map(objects, fn object ->
-      Map.update!(object, :name, &normalize_name/1)
+      Map.update!(object, :name, normalize)
     end)
   end
 end

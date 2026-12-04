@@ -51,9 +51,9 @@ defmodule Genswarms.Backends.BwrapBackend do
     (`kernel.unprivileged_userns_clone = 1`, or a seccomp profile / `hostUsers:
     false` that permits `clone(CLONE_NEWUSER)`)
   - Pre-built sandbox base layers (via `nix build .#sandboxBase-*`)
-  - `:cgroup` mode additionally needs systemd + `SYS_ADMIN`; `:rootless` needs
-    neither. fuse-overlayfs (the overlay layer) still wants `/dev/fuse` — a
-    device mount, allowed in a restricted pod, NOT a capability.
+  - `:cgroup` mode additionally needs systemd + `SYS_ADMIN` and fuse-overlayfs
+    with `/dev/fuse`; `:rootless` needs neither. Its per-agent writable root is
+    materialized from the Nix base's symlink forest without a kernel mount.
   """
 
   @behaviour Genswarms.Backends.BackendBehaviour
@@ -69,7 +69,7 @@ defmodule Genswarms.Backends.BwrapBackend do
     SeccompProfile
   }
 
-  alias Genswarms.Backends.EgressGuard
+  alias Genswarms.Backends.{EgressGuard, OciCli}
   alias Genswarms.Observability.LogStore
 
   defstruct [
@@ -122,30 +122,23 @@ defmodule Genswarms.Backends.BwrapBackend do
 
     rootless? = Map.get(config, :privilege_mode, :cgroup) == :rootless
 
-    # Setup overlay filesystem. :cgroup mounts fuse-overlayfs and binds the
-    # merged dir as /; :rootless creates the SAME upper/work layout but lets
-    # bwrap mount the overlay itself inside the sandbox's user namespace
-    # (kernel overlayfs-in-userns) — no fuse process, no /dev/fuse.
+    # Setup the per-agent root. :cgroup mounts fuse-overlayfs and binds the
+    # merged dir as /; :rootless materializes the Nix base's directory/symlink
+    # skeleton into merged/ — no nested overlay, fuse process, or /dev/fuse.
     # Seed files (DNS + harness config) go into upper/ BEFORE any mount:
     # in :cgroup mode the seed callback runs pre-fuse-overlayfs (writing
     # upper/ under a live mount is undefined and broke the sandbox's
     # /root/.subzeroclaw bind targets — bwrap exit 1 at launch); in
-    # :rootless nothing mounts on the host, so seeding right after is safe.
+    # :rootless stages the same upper/ seed and merges it while materializing.
     seed = fn agent_dir ->
       setup_dns_config(agent_dir)
       setup_harness_config(agent_dir, config)
+      setup_api_key_secret(agent_dir, config)
     end
 
     overlay_result =
       if rootless? do
-        case OverlayManager.setup_overlay(sandbox_id, presets, :rootless) do
-          {:ok, dir, base} ->
-            :ok = seed.(dir)
-            {:ok, dir, base}
-
-          error ->
-            error
-        end
+        OverlayManager.setup_overlay(sandbox_id, presets, mode: :rootless, seed: seed)
       else
         case OverlayManager.setup_overlay(sandbox_id, presets, seed: seed) do
           {:ok, dir} -> {:ok, dir, nil}
@@ -154,9 +147,7 @@ defmodule Genswarms.Backends.BwrapBackend do
       end
 
     case overlay_result do
-      {:ok, overlay_dir, rootless_base} ->
-        config = if rootless_base, do: Map.put(config, :rootless_base, rootless_base), else: config
-
+      {:ok, overlay_dir, _base_layer} ->
         # Compute the /nix/store bind set. `:full` (default) = the legacy single
         # /nix/store bind; `:closure` = the minimal per-path closure. Fail closed:
         # a closure failure tears down the overlay and aborts rather than running
@@ -223,6 +214,10 @@ defmodule Genswarms.Backends.BwrapBackend do
                 # so no command injection via any argument value.
                 port =
                   Port.open({:spawn_executable, executable}, [{:args, full_args} | port_opts])
+
+                if scope_name && not CgroupManager.await_scope_active(scope_name) do
+                  raise "cgroup unit #{scope_name} did not become active"
+                end
 
                 ref = %__MODULE__{
                   port: port,
@@ -481,6 +476,33 @@ defmodule Genswarms.Backends.BwrapBackend do
   end
 
   @doc false
+  # Keep the provider credential out of both the bwrap/systemd argv and the
+  # launcher environment. The wrapper reads this fixed, private path inside the
+  # sandbox and exports the value only for subzeroclaw. EndpointPolicy is still
+  # the authority here: a server-env key is never materialized for an
+  # untrusted/custom endpoint.
+  #
+  # MUST run before the overlay is mounted (see the seed callback in start/2).
+  # Public for focused tests.
+  def setup_api_key_secret(overlay_dir, config) do
+    case Genswarms.Backends.EndpointPolicy.resolve(config) do
+      {_endpoint, nil} ->
+        :ok
+
+      {_endpoint, api_key} ->
+        dir = Path.join([overlay_dir, "upper", "run", "secrets"])
+        path = Path.join(dir, "subzeroclaw-api-key")
+        File.mkdir_p!(dir)
+        # Protect the creation window too: File.write/3 follows the process
+        # umask, so the final chmod alone could briefly leave a new file 0644.
+        File.chmod!(dir, 0o700)
+        File.write!(path, api_key, [:binary])
+        File.chmod!(path, 0o600)
+        :ok
+    end
+  end
+
+  @doc false
   # Chooses the resource-isolation wrapper for a sandbox and returns the
   # `{executable, argv, scope_name}` triple spawned via execvp. Two paths:
   #
@@ -532,7 +554,7 @@ defmodule Genswarms.Backends.BwrapBackend do
 
     # Get environment variables to pass to sandbox. EndpointPolicy withholds the
     # server-env API key from an untrusted/custom endpoint (SSRF guard, #28).
-    {endpoint, api_key} = Genswarms.Backends.EndpointPolicy.resolve(config)
+    {endpoint, _api_key} = Genswarms.Backends.EndpointPolicy.resolve(config)
     # subzeroclaw no longer reads SUBZEROCLAW_MODEL — the model + routing policy
     # ride in SUBZEROCLAW_REQUEST_EXTRA (a bare model is wrapped for back-compat);
     # the compaction policy in SUBZEROCLAW_COMPACT_EXTRA. No SUBZEROCLAW_MODEL env
@@ -541,9 +563,9 @@ defmodule Genswarms.Backends.BwrapBackend do
     model = Map.get(config, :model)
 
     request_extra =
-      config_json(config, :request_extra) || (model && Jason.encode!(%{"model" => model}))
+      OciCli.config_json(config, :request_extra) || (model && Jason.encode!(%{"model" => model}))
 
-    compact_extra = config_json(config, :compact_extra)
+    compact_extra = OciCli.config_json(config, :compact_extra)
     mock_script = Map.get(config, :mock_script) || System.get_env("SUBZEROCLAW_MOCK_SCRIPT")
     # If recording enabled, always write to workspace inside bwrap
     record_script =
@@ -565,32 +587,14 @@ defmodule Genswarms.Backends.BwrapBackend do
     # Core bwrap arguments
     # ORDER MATTERS: overlay as root first, then other mounts on top
     # User namespace isolation
-    # Root filesystem (MUST be first):
-    #   :cgroup   — the fuse-overlayfs merged dir, pre-mounted host-side.
-    #   :rootless — bwrap mounts the overlay ITSELF inside the userns
-    #               (--overlay-src base --overlay upper work /): kernel
-    #               overlayfs-in-userns, no fuse, no /dev/fuse. Same upper/
-    #               layout, so DNS/harness files written to upper/ appear in /
-    #               identically in both modes.
+    # Root filesystem (MUST be first): merged/ is either the host-side FUSE
+    # union (:cgroup) or a per-agent materialized Nix symlink forest
+    # (:rootless). Both use the same bind argv and remain writable per agent.
     # Nix store binds — `:full` = the single /nix/store bind; `:closure` =
     # per-path closure binds. Spliced at the SAME position the legacy bind
     # held (right after the root, before all other binds), so the existing
     # arg ordering is preserved.
-    root_args =
-      case Map.get(config, :rootless_base) do
-        nil ->
-          ["--bind", Path.join(overlay_dir, "merged"), "/"]
-
-        base ->
-          [
-            "--overlay-src",
-            base,
-            "--overlay",
-            Path.join(overlay_dir, "upper"),
-            Path.join(overlay_dir, "work"),
-            "/"
-          ]
-      end
+    root_args = ["--bind", Path.join(overlay_dir, "merged"), "/"]
 
     args =
       ([
@@ -675,85 +679,85 @@ defmodule Genswarms.Backends.BwrapBackend do
       end
 
     rest_args =
-      proc_args ++
-      [
-        # Essential virtual filesystems
-        "--tmpfs",
-        "/tmp",
-        "--dev",
-        "/dev",
+      (proc_args ++
+         [
+           # Essential virtual filesystems
+           "--tmpfs",
+           "/tmp",
+           "--dev",
+           "/dev",
 
-        # Provide /usr/bin/env so shebangs like `#!/usr/bin/env bash` work.
-        # The base layer ships env at /bin/env; this symlink makes the standard
-        # POSIX path resolve to it.
-        "--symlink",
-        "/bin/env",
-        "/usr/bin/env",
+           # Provide /usr/bin/env so shebangs like `#!/usr/bin/env bash` work.
+           # The base layer ships env at /bin/env; this symlink makes the standard
+           # POSIX path resolve to it.
+           "--symlink",
+           "/bin/env",
+           "/usr/bin/env",
 
-        # Hostname
-        "--hostname",
-        sandbox_id,
+           # Hostname
+           "--hostname",
+           sandbox_id,
 
-        # Die when parent dies (prevents orphan processes)
-        "--die-with-parent",
+           # Die when parent dies (prevents orphan processes)
+           "--die-with-parent",
 
-        # Set working directory
-        "--chdir",
-        "/workspace",
+           # Never inherit the orchestrator/service environment into the
+           # sandbox. Only the explicit --setenv entries below cross the
+           # boundary (provider credentials arrive via /run/secrets).
+           "--clearenv",
 
-        # Set environment inside sandbox
-        "--setenv",
-        "PATH",
-        path_value,
-        "--setenv",
-        "HOME",
-        "/root",
-        "--setenv",
-        "TERM",
-        "xterm-256color",
-        "--setenv",
-        "SSL_CERT_FILE",
-        "/etc/ssl/certs/ca-bundle.crt",
-        "--setenv",
-        "SUBZEROCLAW_AGENT_NAME",
-        to_string(name),
+           # Set working directory
+           "--chdir",
+           "/workspace",
 
-        # Logs directory env var for subzeroclaw
-        logs_dir && "--setenv",
-        logs_dir && "SUBZEROCLAW_LOGS",
-        logs_dir && "/logs",
+           # Set environment inside sandbox
+           "--setenv",
+           "PATH",
+           path_value,
+           "--setenv",
+           "HOME",
+           "/root",
+           "--setenv",
+           "TERM",
+           "xterm-256color",
+           "--setenv",
+           "SSL_CERT_FILE",
+           "/etc/ssl/certs/ca-bundle.crt",
+           "--setenv",
+           "SUBZEROCLAW_AGENT_NAME",
+           to_string(name),
 
-        # Mock script (if set, subzeroclaw skips API calls)
-        mock_script && "--setenv",
-        mock_script && "SUBZEROCLAW_MOCK_SCRIPT",
-        mock_script && mock_script,
+           # Logs directory env var for subzeroclaw
+           logs_dir && "--setenv",
+           logs_dir && "SUBZEROCLAW_LOGS",
+           logs_dir && "/logs",
 
-        # Record script (if set, subzeroclaw saves API responses for later replay)
-        record_script && "--setenv",
-        record_script && "SUBZEROCLAW_RECORD_SCRIPT",
-        record_script && "/workspace/.recorded_responses.json",
+           # Mock script (if set, subzeroclaw skips API calls)
+           mock_script && "--setenv",
+           mock_script && "SUBZEROCLAW_MOCK_SCRIPT",
+           mock_script && mock_script,
 
-        # API key (required for subzeroclaw unless mock mode)
-        api_key && "--setenv",
-        api_key && "SUBZEROCLAW_API_KEY",
-        api_key && api_key,
+           # Record script (if set, subzeroclaw saves API responses for later replay)
+           record_script && "--setenv",
+           record_script && "SUBZEROCLAW_RECORD_SCRIPT",
+           record_script && "/workspace/.recorded_responses.json",
 
-        # Routing policy + model: subzeroclaw reads SUBZEROCLAW_REQUEST_EXTRA (a
-        # bare {"model": ...} for back-compat, or the full routing policy_ir).
-        request_extra && "--setenv",
-        request_extra && "SUBZEROCLAW_REQUEST_EXTRA",
-        request_extra && request_extra,
+           # Routing policy + model: subzeroclaw reads SUBZEROCLAW_REQUEST_EXTRA (a
+           # bare {"model": ...} for back-compat, or the full routing policy_ir).
+           request_extra && "--setenv",
+           request_extra && "SUBZEROCLAW_REQUEST_EXTRA",
+           request_extra && request_extra,
 
-        # Compaction policy (optional): keep_recent + cheap-summariser policy_ir.
-        compact_extra && "--setenv",
-        compact_extra && "SUBZEROCLAW_COMPACT_EXTRA",
-        compact_extra && compact_extra,
+           # Compaction policy (optional): keep_recent + cheap-summariser policy_ir.
+           compact_extra && "--setenv",
+           compact_extra && "SUBZEROCLAW_COMPACT_EXTRA",
+           compact_extra && compact_extra,
 
-        # Endpoint (optional)
-        endpoint && "--setenv",
-        endpoint && "SUBZEROCLAW_ENDPOINT",
-        endpoint && endpoint
-      ]
+           # Endpoint (optional)
+           endpoint && "--setenv",
+           endpoint && "SUBZEROCLAW_ENDPOINT",
+           endpoint && endpoint
+         ])
       |> Enum.filter(&(&1 != nil))
 
     # Extra environment variables from config (e.g., TARGET_DESCRIPTION)
@@ -800,32 +804,30 @@ defmodule Genswarms.Backends.BwrapBackend do
 
   defp build_env(name, config) do
     base_env = [
+      # Port environments extend the parent environment by default. Explicitly
+      # remove the standard provider variable from the host-side launcher;
+      # the sandbox wrapper receives it from the private overlay file instead.
+      {~c"SUBZEROCLAW_API_KEY", false},
       {~c"SUBZEROCLAW_AGENT_NAME", String.to_charlist(name)},
       {~c"HOME", ~c"/root"},
       {~c"PATH", ~c"/nix/base/bin:/usr/bin:/bin"},
       {~c"SSL_CERT_FILE", ~c"/nix/store/cacert/etc/ssl/certs/ca-bundle.crt"}
     ]
 
-    {policy_endpoint, policy_api_key} = Genswarms.Backends.EndpointPolicy.resolve(config)
-
-    api_key_env =
-      case policy_api_key do
-        nil -> []
-        key -> [{~c"SUBZEROCLAW_API_KEY", String.to_charlist(key)}]
-      end
+    {policy_endpoint, _policy_api_key} = Genswarms.Backends.EndpointPolicy.resolve(config)
 
     # Model + routing policy ride in SUBZEROCLAW_REQUEST_EXTRA (bare model wrapped
     # for back-compat); compaction policy in SUBZEROCLAW_COMPACT_EXTRA. No dead
     # SUBZEROCLAW_MODEL var — it would clobber an inherited REQUEST_EXTRA policy.
     request_extra_env =
-      case config_json(config, :request_extra) ||
+      case OciCli.config_json(config, :request_extra) ||
              (Map.get(config, :model) && Jason.encode!(%{"model" => Map.get(config, :model)})) do
         nil -> []
         json -> [{~c"SUBZEROCLAW_REQUEST_EXTRA", String.to_charlist(json)}]
       end
 
     compact_extra_env =
-      case config_json(config, :compact_extra) do
+      case OciCli.config_json(config, :compact_extra) do
         nil -> []
         json -> [{~c"SUBZEROCLAW_COMPACT_EXTRA", String.to_charlist(json)}]
       end
@@ -846,18 +848,7 @@ defmodule Genswarms.Backends.BwrapBackend do
           [{~c"SWARM_TOPOLOGY", String.to_charlist(topology_str)}]
       end
 
-    base_env ++
-      api_key_env ++ request_extra_env ++ compact_extra_env ++ endpoint_env ++ topology_env
-  end
-
-  # Accept request_extra/compact_extra as a JSON string or an Elixir map.
-  defp config_json(config, key) do
-    case Map.get(config, key) do
-      nil -> nil
-      v when is_binary(v) -> v
-      v when is_map(v) -> Jason.encode!(v)
-      _ -> nil
-    end
+    base_env ++ request_extra_env ++ compact_extra_env ++ endpoint_env ++ topology_env
   end
 
   defp find_subzeroclaw_binary(config) do

@@ -6,12 +6,12 @@ defmodule GenswarmsWeb.SwarmController do
   use GenswarmsWeb, :controller
 
   alias Genswarms.SwarmManager
-  alias Genswarms.Agents.{AgentSupervisor, AgentServer}
-  alias Genswarms.Config.SwarmConfig
-  alias Genswarms.Backends.OciCli
+  alias Genswarms.Agents.{AgentServer, AgentSupervisor}
+  alias Genswarms.Config.{Loader, RequestNames, SwarmConfig}
+  alias Genswarms.Backends.{DockerBackend, OciCli}
   alias Genswarms.Objects.{ObjectSupervisor, ObjectServer}
   alias Genswarms.Routing.Router
-  alias Genswarms.CLI.SwarmRegistry
+  alias Genswarms.CLI.{DaemonBridge, SwarmRegistry}
 
   @doc """
   Lists all swarms.
@@ -29,8 +29,37 @@ defmodule GenswarmsWeb.SwarmController do
   POST /api/swarms
   Body: { "config": { ... } } or { "config_path": "path/to/config.exs" }
   """
+  def create(conn, %{"ir" => document}) do
+    result =
+      with {:ok, ir} <- Genswarms.IR.State.parse(document),
+           :ok <- RequestNames.admit(Enum.map(ir.agents ++ ir.objects, & &1.name)) do
+        SwarmManager.start_from_ir(document)
+      end
+
+    case result do
+      {:ok, name} ->
+        conn |> put_status(:created) |> json(%{status: "created", swarm_name: name})
+
+      {:error, reason}
+      when reason in [
+             :restricted_names,
+             :dynamic_name_limit_reached,
+             :atom_table_capacity_low,
+             :invalid_name_policy,
+             :invalid_node_name
+           ] ->
+        conn |> put_status(:bad_request) |> json(%{error: format_error(reason)})
+
+      {:error, _} ->
+        conn |> put_status(:bad_request) |> json(%{error: "Invalid or unavailable IR seed"})
+    end
+  end
+
   def create(conn, %{"config" => config}) do
-    case SwarmManager.start_from_config(config) do
+    result =
+      with {:ok, parsed} <- Loader.load_map(config), do: SwarmManager.start_from_config(parsed)
+
+    case result do
       {:ok, swarm_name} ->
         conn
         |> put_status(:created)
@@ -71,7 +100,7 @@ defmodule GenswarmsWeb.SwarmController do
   def create(conn, _params) do
     conn
     |> put_status(:bad_request)
-    |> json(%{error: "Missing 'config' or 'config_path' parameter"})
+    |> json(%{error: "Missing 'ir', 'config' or 'config_path' parameter"})
   end
 
   @doc """
@@ -83,7 +112,10 @@ defmodule GenswarmsWeb.SwarmController do
     # Try in-process SwarmManager first, fall back to SQLite registry for daemon swarms
     result =
       try do
-        SwarmManager.status(name)
+        case SwarmManager.status(name) do
+          {:error, :not_found} -> get_daemon_swarm_status(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           get_daemon_swarm_status(name)
@@ -155,7 +187,10 @@ defmodule GenswarmsWeb.SwarmController do
 
     result =
       try do
-        SwarmManager.stop(name)
+        case SwarmManager.stop(name) do
+          {:error, :not_found} -> stop_daemon_swarm(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           # Daemon swarm - stop containers directly
@@ -188,11 +223,14 @@ defmodule GenswarmsWeb.SwarmController do
   def pause(conn, %{"name" => name}) do
     result =
       try do
-        SwarmManager.pause(name)
+        case SwarmManager.pause(name) do
+          {:error, :not_found} -> pause_daemon_swarm(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           # Daemon swarm - pause containers directly
-          pause_containers(name)
+          pause_daemon_swarm(name)
       end
 
     case result do
@@ -219,11 +257,14 @@ defmodule GenswarmsWeb.SwarmController do
   def resume(conn, %{"name" => name}) do
     result =
       try do
-        SwarmManager.resume(name)
+        case SwarmManager.resume(name) do
+          {:error, :not_found} -> resume_daemon_swarm(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           # Daemon swarm - resume containers directly
-          resume_containers(name)
+          resume_daemon_swarm(name)
       end
 
     case result do
@@ -250,6 +291,42 @@ defmodule GenswarmsWeb.SwarmController do
     - delete: true to clean slate (delete old data before restart)
   """
   def restart(conn, %{"name" => name} = params) do
+    case SwarmRegistry.load_ir_seed(name) do
+      {:ok, _} -> restart_ir(conn, name, params)
+      {:error, :not_found} -> restart_config(conn, params)
+      {:error, _} -> conn |> put_status(:conflict) |> json(%{error: "Invalid persisted IR seed"})
+    end
+  end
+
+  @doc "Restores a stopped native IR swarm from SQLite in the API process."
+  def restore(conn, %{"name" => name}) do
+    case SwarmManager.restore_swarm(name) do
+      {:ok, ^name} ->
+        json(conn, %{status: "restored", swarm_name: name})
+
+      {:error, :not_found} ->
+        conn |> put_status(:not_found) |> json(%{error: "No persisted IR seed"})
+
+      {:error, _} ->
+        conn |> put_status(:conflict) |> json(%{error: "IR restoration failed"})
+    end
+  end
+
+  defp restart_ir(conn, name, params) do
+    if params["delete"] in [true, "true"] do
+      conn
+      |> put_status(:bad_request)
+      |> json(%{error: "Purging a native IR swarm requires an explicit new seed"})
+    else
+      case SwarmManager.stop(name) do
+        {:ok, _} -> restore(conn, %{"name" => name})
+        {:error, :not_found} -> restore(conn, %{"name" => name})
+        {:error, _} -> conn |> put_status(:conflict) |> json(%{error: "Swarm stop failed"})
+      end
+    end
+  end
+
+  defp restart_config(conn, %{"name" => name} = params) do
     delete_data = params["delete"] == "true"
 
     # Get config path before stopping
@@ -266,7 +343,10 @@ defmodule GenswarmsWeb.SwarmController do
     else
       # Stop the swarm
       try do
-        SwarmManager.stop(name)
+        case SwarmManager.stop(name) do
+          {:error, :not_found} -> stop_daemon_swarm(name)
+          other -> other
+        end
       catch
         :exit, {:noproc, _} ->
           stop_daemon_swarm(name)
@@ -298,11 +378,13 @@ defmodule GenswarmsWeb.SwarmController do
   Body: { "from": "agent1", "to": "agent2", "content": "message" }
   """
   def route_message(conn, %{"name" => name, "from" => from, "to" => to, "content" => content}) do
-    from_atom = String.to_atom(from)
-    to_atom = String.to_atom(to)
-
-    Router.route(name, from_atom, to_atom, content)
-    json(conn, %{status: "routed", from: from, to: to, swarm: name})
+    with from_atom when not is_nil(from_atom) <- safe_atom(from),
+         to_atom when not is_nil(to_atom) <- safe_atom(to) do
+      Router.route(name, from_atom, to_atom, content)
+      json(conn, %{status: "routed", from: from, to: to, swarm: name})
+    else
+      _ -> conn |> put_status(:bad_request) |> json(%{error: "Unknown message endpoint"})
+    end
   end
 
   def route_message(conn, _params) do
@@ -376,7 +458,7 @@ defmodule GenswarmsWeb.SwarmController do
   GET /api/swarms/:swarm_name/agents/:agent_name
   """
   def show_agent(conn, %{"swarm_name" => swarm_name, "agent_name" => agent_name}) do
-    agent_name = String.to_atom(agent_name)
+    agent_name = String.to_existing_atom(agent_name)
 
     case AgentServer.get_status(swarm_name, agent_name) do
       status when is_map(status) ->
@@ -405,12 +487,13 @@ defmodule GenswarmsWeb.SwarmController do
 
     # Try in-process first, fall back to task queue for daemon swarms
     result =
-      try do
-        SwarmManager.send_task(swarm_name, agent_name, task)
-      catch
-        :exit, {:noproc, _} ->
+      case SwarmManager.send_task(swarm_name, agent_name, task) do
+        {:error, :agent_not_found} ->
           # Daemon swarm - queue task in SQLite for daemon to pick up
           SwarmRegistry.queue_task(swarm_name, agent_name, task)
+
+        other ->
+          other
       end
 
     case result do
@@ -436,28 +519,58 @@ defmodule GenswarmsWeb.SwarmController do
   POST /api/swarms/:swarm_name/agents/:agent_name/restart
   """
   def restart_agent(conn, %{"swarm_name" => swarm_name, "agent_name" => agent_name}) do
-    agent_name_atom = String.to_atom(agent_name)
+    case DaemonBridge.dispatch(swarm_name, :restart_agent, %{name: agent_name}, timeout: 30_000) do
+      :ok ->
+        json(conn, %{status: "restarted", agent: agent_name})
 
-    # Get current status to retrieve config
-    case SwarmManager.status(swarm_name) do
-      {:ok, %{config: _config}} ->
-        # Find agent config (simplified - would need full config in real impl)
-        case AgentSupervisor.restart_agent(swarm_name, agent_name_atom, %{name: agent_name_atom}) do
-          {:ok, _pid} ->
-            json(conn, %{status: "restarted", agent: agent_name})
+      {:ok, _value} ->
+        json(conn, %{status: "restarted", agent: agent_name})
 
-          {:error, reason} ->
-            conn
-            |> put_status(:internal_server_error)
-            |> json(%{error: format_error(reason)})
-        end
-
-      {:error, :not_found} ->
-        conn
-        |> put_status(:not_found)
-        |> json(%{error: "Swarm not found"})
+      {:error, reason} ->
+        status = if not_found_reason?(reason), do: :not_found, else: :internal_server_error
+        conn |> put_status(status) |> json(%{error: format_error(reason)})
     end
   end
+
+  @doc "Interrupts a backend turn without destroying a persistent session."
+  def interrupt_agent(conn, %{"swarm_name" => swarm_name, "agent_name" => agent_name}) do
+    result = DaemonBridge.dispatch(swarm_name, :interrupt_agent, %{name: agent_name})
+
+    case result do
+      :ok ->
+        json(conn, %{status: "interrupted", agent: agent_name})
+
+      {:error, reason} ->
+        status = if not_found_reason?(reason), do: :not_found, else: :conflict
+
+        conn
+        |> put_status(status)
+        |> json(%{error: format_error(reason)})
+    end
+  end
+
+  @doc "Returns attachable session metadata for persistent backends."
+  def agent_session(conn, %{"swarm_name" => swarm_name, "agent_name" => agent_name}) do
+    case DaemonBridge.dispatch(swarm_name, :agent_session, %{name: agent_name}) do
+      {:ok, info} when is_map(info) and map_size(info) > 0 ->
+        json(conn, info)
+
+      {:error, reason} ->
+        status = if not_found_reason?(reason), do: :not_found, else: :unprocessable_entity
+
+        conn
+        |> put_status(status)
+        |> json(%{error: format_error(reason)})
+
+      _ ->
+        conn
+        |> put_status(:unprocessable_entity)
+        |> json(%{error: "Backend does not expose an attachable session"})
+    end
+  end
+
+  defp not_found_reason?(reason),
+    do: reason in [:swarm_not_found, :agent_not_found, ":swarm_not_found", ":agent_not_found"]
 
   @doc """
   Gets the topology of a swarm.
@@ -541,9 +654,8 @@ defmodule GenswarmsWeb.SwarmController do
   GET /api/swarms/:swarm_name/agents/:agent_name/logs
   """
   def agent_logs(conn, %{"swarm_name" => swarm_name, "agent_name" => agent_name}) do
-    agent_name = String.to_atom(agent_name)
-
     try do
+      agent_name = String.to_existing_atom(agent_name)
       logs = AgentServer.get_logs(swarm_name, agent_name)
       json(conn, %{logs: logs})
     rescue
@@ -560,10 +672,10 @@ defmodule GenswarmsWeb.SwarmController do
   GET /api/swarms/:swarm_name/agents/:agent_name/history
   """
   def agent_history(conn, %{"swarm_name" => swarm_name, "agent_name" => agent_name} = params) do
-    agent_name = String.to_atom(agent_name)
     limit = Map.get(params, "limit", "100") |> String.to_integer()
 
     try do
+      agent_name = String.to_existing_atom(agent_name)
       history = AgentServer.get_history(swarm_name, agent_name, limit)
       json(conn, %{history: history})
     rescue
@@ -580,9 +692,8 @@ defmodule GenswarmsWeb.SwarmController do
   GET /api/swarms/:swarm_name/agents/:agent_name/skills
   """
   def agent_skills(conn, %{"swarm_name" => swarm_name, "agent_name" => agent_name}) do
-    agent_name = String.to_atom(agent_name)
-
     try do
+      agent_name = String.to_existing_atom(agent_name)
       skills = AgentServer.get_skills_content(swarm_name, agent_name)
       json(conn, %{skills: skills})
     rescue
@@ -605,7 +716,7 @@ defmodule GenswarmsWeb.SwarmController do
         "skill_name" => skill_name,
         "content" => content
       }) do
-    agent_name_atom = String.to_atom(agent_name)
+    agent_name_atom = String.to_existing_atom(agent_name)
 
     case AgentServer.update_skill(swarm_name, agent_name_atom, skill_name, content) do
       :ok ->
@@ -621,6 +732,8 @@ defmodule GenswarmsWeb.SwarmController do
         |> put_status(:internal_server_error)
         |> json(%{error: format_error(reason)})
     end
+  rescue
+    ArgumentError -> conn |> put_status(:not_found) |> json(%{error: "Agent not found"})
   end
 
   # Private helpers
@@ -737,7 +850,7 @@ defmodule GenswarmsWeb.SwarmController do
 
     case SwarmRegistry.get_swarm(name) do
       {:ok, swarm} ->
-        prefix
+        name
         |> list_docker_containers()
         |> Enum.each(fn container ->
           docker_cmd(["stop", container])
@@ -759,12 +872,10 @@ defmodule GenswarmsWeb.SwarmController do
     end
   end
 
-  defp list_docker_containers(prefix) do
-    case docker_cmd(["ps", "-a", "--filter", "name=#{prefix}", "--format", "{{.Names}}"]) do
-      {output, 0} ->
-        output
-        |> String.split("\n", trim: true)
-        |> Enum.filter(&String.starts_with?(&1, prefix))
+  defp list_docker_containers(swarm_name) do
+    case DockerBackend.swarm_containers(swarm_name, :all) do
+      {:ok, containers} ->
+        containers
 
       _ ->
         []
@@ -795,18 +906,23 @@ defmodule GenswarmsWeb.SwarmController do
   defp docker_cmd(args), do: OciCli.cmd("docker", args)
   defp apple_container_cmd(args), do: OciCli.cmd("container", args)
 
+  defp pause_daemon_swarm(name) do
+    case SwarmRegistry.get_swarm(name) do
+      {:ok, _swarm} -> pause_containers(name)
+      {:error, :not_found} -> {:error, :not_found}
+    end
+  end
+
+  defp resume_daemon_swarm(name) do
+    case SwarmRegistry.get_swarm(name) do
+      {:ok, _swarm} -> resume_containers(name)
+      {:error, :not_found} -> {:error, :not_found}
+    end
+  end
+
   defp pause_containers(swarm_name) do
-    prefix = "szc-#{swarm_name}-"
-
-    case System.cmd("docker", ["ps", "--filter", "name=#{prefix}", "--format", "{{.Names}}"],
-           stderr_to_stdout: true
-         ) do
-      {output, 0} ->
-        containers =
-          output
-          |> String.split("\n", trim: true)
-          |> Enum.filter(&String.starts_with?(&1, prefix))
-
+    case DockerBackend.swarm_containers(swarm_name, :running) do
+      {:ok, containers} ->
         count =
           Enum.reduce(containers, 0, fn container, acc ->
             case System.cmd("docker", ["pause", container], stderr_to_stdout: true) do
@@ -823,27 +939,8 @@ defmodule GenswarmsWeb.SwarmController do
   end
 
   defp resume_containers(swarm_name) do
-    prefix = "szc-#{swarm_name}-"
-
-    case System.cmd(
-           "docker",
-           [
-             "ps",
-             "--filter",
-             "name=#{prefix}",
-             "--filter",
-             "status=paused",
-             "--format",
-             "{{.Names}}"
-           ],
-           stderr_to_stdout: true
-         ) do
-      {output, 0} ->
-        containers =
-          output
-          |> String.split("\n", trim: true)
-          |> Enum.filter(&String.starts_with?(&1, prefix))
-
+    case DockerBackend.swarm_containers(swarm_name, :paused) do
+      {:ok, containers} ->
         count =
           Enum.reduce(containers, 0, fn container, acc ->
             case System.cmd("docker", ["unpause", container], stderr_to_stdout: true) do
@@ -885,6 +982,10 @@ defmodule GenswarmsWeb.SwarmController do
   end
 
   defp format_backend_type(:local), do: "local"
+  defp format_backend_type(:mock), do: "mock"
+  defp format_backend_type({:mock, _}), do: "mock"
+  defp format_backend_type(:bwrap), do: "bwrap"
+  defp format_backend_type({:bwrap, _}), do: "bwrap"
   defp format_backend_type(:apple_container), do: "apple_container"
   defp format_backend_type({:apple_container, _}), do: "apple_container"
   defp format_backend_type({:apple_container, _, _}), do: "apple_container"
@@ -892,6 +993,8 @@ defmodule GenswarmsWeb.SwarmController do
   defp format_backend_type({:docker, _, _}), do: "docker"
   defp format_backend_type({:ssh, _}), do: "ssh"
   defp format_backend_type({:ssh, _, _}), do: "ssh"
+  defp format_backend_type({:tmux, _}), do: "tmux"
+  defp format_backend_type({:tmux, _, _}), do: "tmux"
   defp format_backend_type(_), do: "unknown"
 
   defp get_agent_skills_paths(swarm_name, agent_name) do
@@ -933,7 +1036,7 @@ defmodule GenswarmsWeb.SwarmController do
     get_apple_container_status("szc-#{swarm_name}-#{agent_name}")
   end
 
-  defp get_container_status(swarm_name, agent_name, _backend) do
+  defp get_container_status(swarm_name, agent_name, {:docker, _image}) do
     container_name = "szc-#{swarm_name}-#{agent_name}"
 
     case System.cmd("docker", ["inspect", "-f", "{{.State.Status}}", container_name],
@@ -943,6 +1046,12 @@ defmodule GenswarmsWeb.SwarmController do
       _ -> "not_found"
     end
   end
+
+  defp get_container_status(swarm_name, agent_name, {:docker, _image, _opts}) do
+    get_container_status(swarm_name, agent_name, {:docker, nil})
+  end
+
+  defp get_container_status(_swarm_name, _agent_name, _backend), do: "not_applicable"
 
   defp get_apple_container_status(container_name) do
     case apple_container_cmd(["inspect", container_name]) do
@@ -983,13 +1092,17 @@ defmodule GenswarmsWeb.SwarmController do
   Body: { "add": [["from","to"], ...], "remove": [...] }
   """
   def patch_topology(conn, %{"swarm_name" => swarm} = params) do
-    add = Map.get(params, "add", []) |> Enum.map(&parse_edge/1) |> Enum.reject(&is_nil/1)
-    remove = Map.get(params, "remove", []) |> Enum.map(&parse_edge/1) |> Enum.reject(&is_nil/1)
+    add = Map.get(params, "add", []) |> Enum.map(&parse_edge/1)
+    remove = Map.get(params, "remove", []) |> Enum.map(&parse_edge/1)
 
-    with :ok <- maybe_op(add, &SwarmManager.add_topology_edges(swarm, &1, persist: true)),
+    with false <- Enum.any?(add ++ remove, &is_nil/1),
+         :ok <- maybe_op(add, &SwarmManager.add_topology_edges(swarm, &1, persist: true)),
          :ok <- maybe_op(remove, &SwarmManager.remove_topology_edges(swarm, &1, persist: true)) do
       json(conn, %{status: "ok", added: length(add), removed: length(remove)})
     else
+      true ->
+        conn |> put_status(:bad_request) |> json(%{error: "Invalid or unknown topology endpoint"})
+
       {:error, reason} ->
         conn |> put_status(:bad_request) |> json(%{error: format_error(reason)})
     end
@@ -1000,10 +1113,18 @@ defmodule GenswarmsWeb.SwarmController do
   Body: agent spec (name, backend, skills, ...) plus optional "connections", "incoming"
   """
   def add_agent(conn, %{"swarm_name" => swarm} = params) do
-    {opts, spec_params} = extract_topology_opts(params)
-    spec = parse_agent_spec(spec_params)
+    spec = parse_agent_spec(params)
 
-    case SwarmManager.add_agent(swarm, spec, Keyword.put(opts, :persist, true)) do
+    result =
+      with {:ok, config} <- SwarmManager.get_full_config(swarm),
+           :ok <- Genswarms.IR.Gate.validate_add_agent(config, spec),
+           :ok <- RequestNames.admit([spec.name]) do
+        {opts, _} = extract_topology_opts(params)
+        spec = %{spec | name: safe_atom(spec.name)}
+        SwarmManager.add_agent(swarm, spec, Keyword.put(opts, :persist, true))
+      end
+
+    case result do
       {:ok, name} ->
         conn |> put_status(:created) |> json(%{status: "added", name: name})
 
@@ -1031,7 +1152,25 @@ defmodule GenswarmsWeb.SwarmController do
   """
   def scale_agent_group(conn, %{"swarm_name" => swarm, "base_name" => base, "count" => count})
       when is_integer(count) and count >= 0 do
-    case SwarmManager.scale_agent_group(swarm, base, count, persist: true) do
+    result =
+      with {:ok, config} <- SwarmManager.get_full_config(swarm),
+           :ok <- Genswarms.IR.Gate.validate_scale(config, base, count),
+           true <-
+             Enum.any?(config.agents, fn spec ->
+               name = to_string(spec.name)
+               name == base or String.starts_with?(name, "#{base}_")
+             end),
+           :ok <-
+             RequestNames.admit(
+               if(count == 0, do: [], else: Enum.map(1..count, &"#{base}_#{&1}"))
+             ) do
+        SwarmManager.scale_agent_group(swarm, base, count, persist: true)
+      else
+        false -> {:error, :no_template}
+        error -> error
+      end
+
+    case result do
       {:ok, result} ->
         json(conn, %{status: "ok", result: serialize_scale_result(result)})
 
@@ -1048,8 +1187,7 @@ defmodule GenswarmsWeb.SwarmController do
   POST /api/swarms/:swarm_name/objects
   """
   def add_object(conn, %{"swarm_name" => swarm} = params) do
-    {opts, spec_params} = extract_topology_opts(params)
-    spec = parse_object_spec(spec_params)
+    spec = parse_object_spec(params)
 
     # parse_object_spec only resolves handler to a module that implements the
     # ObjectHandler behaviour; anything else becomes nil. Reject here so a
@@ -1059,7 +1197,15 @@ defmodule GenswarmsWeb.SwarmController do
       |> put_status(:bad_request)
       |> json(%{error: "Invalid or missing object handler"})
     else
-      case SwarmManager.add_object(swarm, spec, Keyword.put(opts, :persist, true)) do
+      result =
+        with {:ok, _} <- SwarmManager.get_full_config(swarm),
+             :ok <- RequestNames.admit([spec.name]) do
+          {opts, _} = extract_topology_opts(params)
+          spec = %{spec | name: safe_atom(spec.name)}
+          SwarmManager.add_object(swarm, spec, Keyword.put(opts, :persist, true))
+        end
+
+      case result do
         {:ok, name} ->
           conn |> put_status(:created) |> json(%{status: "added", name: name})
 
@@ -1182,11 +1328,14 @@ defmodule GenswarmsWeb.SwarmController do
   defp maybe_op(items, fun), do: fun.(items)
 
   defp parse_edge([from, to]) when is_binary(from) and is_binary(to) do
-    {String.to_atom(from), String.to_atom(to)}
+    case {safe_atom(from), safe_atom(to)} do
+      {f, t} when not is_nil(f) and not is_nil(t) -> {f, t}
+      _ -> nil
+    end
   end
 
   defp parse_edge(%{"from" => from, "to" => to}) when is_binary(from) and is_binary(to) do
-    {String.to_atom(from), String.to_atom(to)}
+    parse_edge([from, to])
   end
 
   defp parse_edge(_), do: nil
@@ -1210,7 +1359,7 @@ defmodule GenswarmsWeb.SwarmController do
 
   defp parse_agent_spec(params) do
     %{
-      name: safe_atom(params["name"]),
+      name: params["name"],
       backend: parse_backend(params["backend"]),
       skills: params["skills"] || [],
       model: params["model"],
@@ -1222,7 +1371,7 @@ defmodule GenswarmsWeb.SwarmController do
 
   defp parse_object_spec(params) do
     %{
-      name: safe_atom(params["name"]),
+      name: params["name"],
       handler: safe_module(params["handler"]),
       backend: parse_backend(params["backend"]),
       # JSON gives string keys; a handler reads config with atom keys (as at
@@ -1244,6 +1393,15 @@ defmodule GenswarmsWeb.SwarmController do
 
   defp parse_backend(%{"type" => "docker", "image" => img}), do: {:docker, img}
   defp parse_backend(%{"type" => "ssh", "host" => host}), do: {:ssh, host}
+
+  defp parse_backend(%{"type" => "tmux", "client" => client, "opts" => opts})
+       when client in ~w(codex claude opencode) and is_map(opts),
+       do: {:tmux, client, SwarmConfig.atomize_known_backend_opts(opts)}
+
+  defp parse_backend(%{"type" => "tmux", "client" => client})
+       when client in ~w(codex claude opencode),
+       do: {:tmux, client}
+
   defp parse_backend(%{"type" => "mock"}), do: :mock
   defp parse_backend(%{"type" => "bwrap", "opts" => opts}), do: {:bwrap, opts}
   defp parse_backend(%{"type" => t}), do: safe_atom(t)
@@ -1256,7 +1414,7 @@ defmodule GenswarmsWeb.SwarmController do
     try do
       String.to_existing_atom(s)
     rescue
-      ArgumentError -> String.to_atom(s)
+      ArgumentError -> nil
     end
   end
 

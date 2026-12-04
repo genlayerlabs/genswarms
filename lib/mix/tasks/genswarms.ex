@@ -163,22 +163,25 @@ defmodule Mix.Tasks.Genswarms.Start do
   defp start_daemon(config_path) do
     Output.info("Starting swarm daemon...")
 
-    # Build command to run swarm in background
-    cmd = build_daemon_command(config_path)
     log_dir = Path.join(File.cwd!(), ".genswarms/logs")
     File.mkdir_p!(log_dir)
 
     # Extract swarm name from config for log file
     swarm_name = extract_swarm_name(config_path) || "swarm"
-    log_file = Path.join(log_dir, "#{swarm_name}.log")
+    safe_log_name = sanitize_log_filename(swarm_name)
+    log_file = Path.join(log_dir, "#{safe_log_name}.log")
+
+    # Build command without shell-interpolating config_path or log_file
+    {sh, args} = build_daemon_exec(config_path, log_file)
 
     # Spawn daemon
     port =
-      Port.open({:spawn, cmd}, [
+      Port.open({:spawn_executable, sh}, [
         :binary,
         :exit_status,
         :use_stdio,
         :stderr_to_stdout,
+        {:args, args},
         {:cd, File.cwd!()}
       ])
 
@@ -210,13 +213,33 @@ defmodule Mix.Tasks.Genswarms.Start do
     end
   end
 
-  defp build_daemon_command(config_path) do
-    swarm_name = extract_swarm_name(config_path) || "swarm"
-    log_file = ".genswarms/logs/#{swarm_name}.log"
+  @doc false
+  def build_daemon_exec(config_path, log_file) do
+    sh = System.find_executable("sh") || "/bin/sh"
 
-    # Run mix swarm start --foreground in background, capture PID
-    ~s(sh -c 'nohup mix genswarms.start.daemon "#{config_path}" > #{log_file} 2>&1 & echo $!')
+    # Pass config_path and log_file as positional arguments ($1, $2) so the
+    # shell never interprets metacharacters inside either path.
+    args = [
+      "-c",
+      ~S(nohup mix genswarms.start.daemon "$1" > "$2" 2>&1 & echo $!),
+      "--",
+      config_path,
+      log_file
+    ]
+
+    {sh, args}
   end
+
+  defp sanitize_log_filename(name) when is_binary(name) do
+    case Regex.replace(~r/[^a-zA-Z0-9._-]/, name, "_") do
+      "" -> "swarm"
+      "." -> "swarm"
+      ".." -> "swarm"
+      cleaned -> cleaned
+    end
+  end
+
+  defp sanitize_log_filename(_), do: "swarm"
 
   defp extract_swarm_name(config_path) do
     try do
@@ -249,6 +272,7 @@ defmodule Mix.Tasks.Genswarms.Start.Daemon do
   use Mix.Task
 
   alias Genswarms.CLI.{SwarmRegistry, EnvManager}
+  alias Genswarms.Agents.AgentServer
   alias Genswarms.SwarmManager
 
   # Poll for tasks every 500ms
@@ -333,6 +357,25 @@ defmodule Mix.Tasks.Genswarms.Start.Daemon do
     SwarmManager.remove_agent(swarm_name, name, persist: true)
   end
 
+  defp apply_command(swarm_name, :restart_agent, %{name: name}) do
+    case SwarmManager.restart_agent(swarm_name, name) do
+      {:ok, _pid} -> :ok
+      other -> other
+    end
+  end
+
+  defp apply_command(swarm_name, :interrupt_agent, %{name: name}) do
+    AgentServer.interrupt(swarm_name, existing_agent_name(name))
+  catch
+    :exit, _ -> {:error, :agent_not_found}
+  end
+
+  defp apply_command(swarm_name, :agent_session, %{name: name}) do
+    {:ok, AgentServer.get_session_info(swarm_name, existing_agent_name(name))}
+  catch
+    :exit, _ -> {:error, :agent_not_found}
+  end
+
   defp apply_command(swarm_name, :add_object, payload) do
     {connections, payload} = Map.pop(payload, :_connections, [])
     {incoming, spec} = Map.pop(payload, :_incoming, [])
@@ -382,6 +425,14 @@ defmodule Mix.Tasks.Genswarms.Start.Daemon do
     end)
   end
 
+  defp existing_agent_name(name) when is_atom(name), do: name
+
+  defp existing_agent_name(name) when is_binary(name) do
+    String.to_existing_atom(name)
+  rescue
+    ArgumentError -> name
+  end
+
   defp normalize_result(:ok), do: %{status: "ok"}
   defp normalize_result({:ok, value}), do: %{status: "ok", value: value}
   defp normalize_result({:error, reason}), do: %{status: "error", reason: inspect(reason)}
@@ -391,7 +442,7 @@ defmodule Mix.Tasks.Genswarms.Start.Daemon do
     tasks = SwarmRegistry.get_pending_tasks(swarm_name)
 
     Enum.each(tasks, fn task ->
-      case SwarmManager.send_task(swarm_name, task.agent, task.task) do
+      case deliver_task(swarm_name, task) do
         :ok ->
           SwarmRegistry.mark_task_processed(task.id)
 
@@ -399,6 +450,25 @@ defmodule Mix.Tasks.Genswarms.Start.Daemon do
             swarm: swarm_name,
             agent: task.agent,
             metadata: %{task_id: task.id, task: String.slice(task.task, 0, 100)}
+          )
+
+        {:failed, reason} ->
+          # Permanent failure: no such agent is declared, so retrying every
+          # poll would never succeed.
+          SwarmRegistry.mark_task_processed(task.id)
+          log_task_failed(:error, swarm_name, task, "Dropped task for #{task.agent}", reason)
+
+        {:unconfirmed, reason} ->
+          # The call exited after the task may already have reached the agent
+          # (e.g. a reply timeout). Do not redeliver; do not claim it was dropped.
+          SwarmRegistry.mark_task_processed(task.id)
+
+          log_task_failed(
+            :warning,
+            swarm_name,
+            task,
+            "Task for #{task.agent} was sent but not confirmed; not retrying",
+            reason
           )
 
         {:error, reason} ->
@@ -414,6 +484,55 @@ defmodule Mix.Tasks.Genswarms.Start.Daemon do
           )
       end
     end)
+  end
+
+  # One bad task must not kill the daemon loop.
+  defp deliver_task(swarm_name, task) do
+    case SwarmManager.send_task(swarm_name, task.agent, task.task) do
+      {:error, :agent_not_found} ->
+        # A declared agent that is not registered is restarting: keep the task
+        # pending. Only a name known to be undeclared is a permanent failure;
+        # if the manager cannot answer, keep the task pending too.
+        case declared_agent?(swarm_name, task.agent) do
+          true -> {:error, :agent_restarting}
+          false -> {:failed, :agent_not_found}
+          :unknown -> {:error, :agent_lookup_failed}
+        end
+
+      other ->
+        other
+    end
+  catch
+    :exit, reason -> {:unconfirmed, exit_kind(reason)}
+  end
+
+  defp declared_agent?(swarm_name, agent) when is_atom(agent) do
+    case SwarmManager.get_full_config(swarm_name) do
+      {:ok, config} -> Enum.any?(config.agents, &(&1.name == agent))
+      _ -> false
+    end
+  catch
+    # The task was never sent, so a failed lookup must not count as delivery.
+    :exit, _ -> :unknown
+  end
+
+  # Unknown names stay strings (never interned), so they cannot be declared.
+  defp declared_agent?(_swarm_name, _agent), do: false
+
+  # The full exit reason of a GenServer.call carries the call arguments, i.e.
+  # the task text. Log only its kind.
+  defp exit_kind({kind, {GenServer, :call, _}}) when is_atom(kind), do: kind
+  defp exit_kind(kind) when is_atom(kind), do: kind
+  defp exit_kind(_), do: :exit
+
+  # An unknown agent name is caller-supplied and stays a string; keep it out
+  # of the `agent` column, which event readers convert to an atom.
+  defp log_task_failed(level, swarm_name, task, message, reason) do
+    SwarmRegistry.log_event(level, :agent, :task_failed, "#{message}: #{inspect(reason)}",
+      swarm: swarm_name,
+      agent: if(is_atom(task.agent), do: task.agent),
+      metadata: %{task_id: task.id, agent: to_string(task.agent), reason: inspect(reason)}
+    )
   end
 end
 
@@ -509,7 +628,7 @@ defmodule Mix.Tasks.Genswarms.Status do
 
   use Mix.Task
 
-  alias Genswarms.CLI.{Output, SwarmRegistry}
+  alias Genswarms.CLI.{Output, SwarmRegistry, EnvManager}
 
   @impl Mix.Task
   def run(args) do
@@ -522,7 +641,7 @@ defmodule Mix.Tasks.Genswarms.Status do
     if opts[:help] do
       Mix.shell().info(@moduledoc)
     else
-      load_env()
+      EnvManager.load_for_cli()
       SwarmRegistry.init()
       SwarmRegistry.cleanup_stale()
 
@@ -531,15 +650,6 @@ defmodule Mix.Tasks.Genswarms.Status do
         [swarm_name] -> show_swarm_detail(swarm_name)
         _ -> Output.error("Usage: mix swarm status [swarm_name]")
       end
-    end
-  end
-
-  defp load_env do
-    alias Genswarms.CLI.EnvManager
-
-    case EnvManager.auto_load() do
-      {:ok, path} -> IO.puts("[Genswarms] Loaded environment from #{path}")
-      {:error, :not_found} -> :ok
     end
   end
 
@@ -805,6 +915,8 @@ defmodule Mix.Tasks.Genswarms.Status do
   defp format_backend({:docker, image, _opts}), do: "docker (#{image})"
   defp format_backend({:ssh, host}), do: "ssh (#{host})"
   defp format_backend({:ssh, host, _opts}), do: "ssh (#{host})"
+  defp format_backend({:tmux, client}), do: "tmux (#{client})"
+  defp format_backend({:tmux, client, _opts}), do: "tmux (#{client})"
   defp format_backend(other), do: inspect(other)
 
   defp find_handler_path(handler, config_dir) do
@@ -859,12 +971,12 @@ defmodule Mix.Tasks.Genswarms.Task do
 
   use Mix.Task
 
-  alias Genswarms.CLI.{Output, APIClient, SwarmRegistry}
+  alias Genswarms.CLI.{Output, APIClient, SwarmRegistry, EnvManager}
 
   @impl Mix.Task
   def run([swarm_name, agent_name, task]) do
     # Only need SQLite for task queueing, not full app
-    load_env()
+    EnvManager.load_for_cli()
     SwarmRegistry.init()
 
     # Check if server is running (uses httpc, not full app)
@@ -882,15 +994,6 @@ defmodule Mix.Tasks.Genswarms.Task do
 
   def run(_) do
     Output.error("Usage: mix swarm task <swarm_name> <agent_name> <task>")
-  end
-
-  defp load_env do
-    alias Genswarms.CLI.EnvManager
-
-    case EnvManager.auto_load() do
-      {:ok, path} -> IO.puts("[Genswarms] Loaded environment from #{path}")
-      {:error, :not_found} -> :ok
-    end
   end
 
   defp send_via_api(swarm_name, agent_name, task) do

@@ -70,9 +70,20 @@ defmodule Genswarms.Config.SwarmConfigTest do
       assert {:error, :missing_name} = SwarmConfig.parse(config)
     end
 
-    test "rejects empty agents" do
+    test "accepts empty agents for dynamically managed swarms" do
       config = %{name: "test", agents: []}
-      assert {:error, :missing_or_empty_agents} = SwarmConfig.parse(config)
+
+      assert {:ok, parsed} = SwarmConfig.parse(config)
+      assert parsed.agents == []
+    end
+
+    test "still requires the agents key" do
+      assert {:error, :missing_or_empty_agents} = SwarmConfig.parse(%{name: "test"})
+    end
+
+    test "rejects a non-list agents value" do
+      assert {:error, :missing_or_empty_agents} =
+               SwarmConfig.parse(%{name: "test", agents: %{name: :not_a_list}})
     end
 
     test "rejects agent names containing shell metacharacters (command-injection hardening)" do
@@ -215,6 +226,38 @@ defmodule Genswarms.Config.SwarmConfigTest do
         assert {:ok, _} = SwarmConfig.parse(config)
       end
     end
+
+    test "rejects two nodes with the same name, comparing as strings" do
+      assert {:error, {:duplicate_name, "a"}} =
+               SwarmConfig.parse(%{name: "s", agents: [%{name: :a}, %{name: "a"}]})
+
+      assert {:error, {:duplicate_name, "a"}} =
+               SwarmConfig.parse(%{
+                 name: "s",
+                 agents: [%{name: :a, backend: :mock}],
+                 objects: [%{name: "a", handler: NotLoaded.Handler}]
+               })
+    end
+
+    test "rejects network near-misses everywhere and non-modes on bwrap" do
+      parse = fn agent -> SwarmConfig.parse(%{name: "s", agents: [Map.put(agent, :name, :a)]}) end
+
+      for value <- ["Isolated", :NONE, "open "] do
+        assert {:error, {:invalid_network, ^value}} =
+                 parse.(%{backend: {:docker, "img"}, config: %{network: value}})
+      end
+
+      assert {:error, {:invalid_network, :none}} = parse.(%{config: %{network: :none}})
+
+      assert {:error, {:invalid_network, "my-net"}} =
+               parse.(%{backend: {:bwrap, %{network: "my-net"}}})
+
+      for value <- [:isolated, "isolated", :open, "open"],
+          do: assert({:ok, _} = parse.(%{backend: :bwrap, config: %{network: value}}))
+
+      for value <- [:none, "none", "my-net", :isolated],
+          do: assert({:ok, _} = parse.(%{backend: {:docker, "img", %{network: value}}}))
+    end
   end
 
   describe "build_adjacency_map/1" do
@@ -267,6 +310,7 @@ defmodule Genswarms.Config.SwarmConfigTest do
   describe "backend_module/1" do
     test "returns correct module for local backend" do
       assert SwarmConfig.backend_module(:local) == Genswarms.Backends.LocalBackend
+
       assert SwarmConfig.backend_module({:local, %{workspace: "/tmp/ws"}}) ==
                Genswarms.Backends.LocalBackend
     end
@@ -344,6 +388,9 @@ defmodule Genswarms.Config.SwarmConfigTest do
           "request_extra" => %{"model" => "x/y"},
           "compact_extra" => %{"mode" => "brief"},
           "endpoint" => "https://llm.example",
+          "script" => ["literal"],
+          "port" => 2222,
+          "key_path" => "/keys/worker",
           "population_size" => 10
         })
 
@@ -351,11 +398,15 @@ defmodule Genswarms.Config.SwarmConfigTest do
       assert opts.request_extra == %{"model" => "x/y"}
       assert opts.compact_extra == %{"mode" => "brief"}
       assert opts.endpoint == "https://llm.example"
+      assert opts.script == ["literal"]
+      assert opts.port == 2222
+      assert opts.key_path == "/keys/worker"
       assert opts["population_size"] == 10
 
       assert :request_extra in SwarmConfig.backend_config_keys()
       assert :compact_extra in SwarmConfig.backend_config_keys()
       assert :endpoint in SwarmConfig.backend_config_keys()
+      assert :xargs_executable in SwarmConfig.backend_config_keys()
     end
   end
 
@@ -383,6 +434,33 @@ defmodule Genswarms.Config.SwarmConfigTest do
 
     test "passes non-maps through" do
       assert SwarmConfig.atomize_config_keys(nil) == nil
+    end
+  end
+
+  describe "review follow-ups" do
+    test "an edge listed twice is kept once" do
+      assert {:ok, config} =
+               SwarmConfig.parse(%{
+                 name: "dup-edges",
+                 agents: [%{name: :a, backend: :mock}, %{name: :b, backend: :mock}],
+                 topology: [{:a, :b}, {"a", "b"}, {:b, :a}]
+               })
+
+      assert config.topology == [{:a, :b}, {:b, :a}]
+    end
+
+    test "network: :isolated is rejected on backends that cannot isolate" do
+      for backend <- [:local, {:local, %{}}, {:ssh, "user@host"}, {:ssh, "user@host", %{}}],
+          value <- [:isolated, "isolated"] do
+        agent = %{name: :a, backend: backend, config: %{network: value}}
+
+        assert {:error, {:invalid_network, ^value}} =
+                 SwarmConfig.parse(%{name: "iso", agents: [agent]}),
+               "#{inspect(backend)} accepted network: #{inspect(value)}"
+      end
+
+      assert {:ok, _} =
+               SwarmConfig.parse(%{name: "iso", agents: [%{name: :a, backend: :local}]})
     end
   end
 end

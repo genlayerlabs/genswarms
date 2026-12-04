@@ -52,7 +52,7 @@ defmodule Genswarms.Objects.ObjectServerAwaitInitTest do
 
   test "await_init returns {:error, reason} once a rejecting init resolves" do
     swarm = start(:bad_obj, %{bad: true})
-    assert {:error, :bad_config} = ObjectServer.await_init(swarm, :bad_obj)
+    assert {:error, :rejected} = ObjectServer.await_init(swarm, :bad_obj)
   end
 
   test "await_init blocks until a slow init actually resolves" do
@@ -70,10 +70,10 @@ defmodule Genswarms.Objects.ObjectServerAwaitInitTest do
     swarm = start(:bad_obj2, %{bad: true})
 
     # Let it resolve first.
-    assert {:error, :bad_config} = ObjectServer.await_init(swarm, :bad_obj2)
+    assert {:error, :rejected} = ObjectServer.await_init(swarm, :bad_obj2)
     # A second, later caller must get the same answer via init_error —
     # not hang (nothing left to queue on) and not get a stale :ok.
-    assert {:error, :bad_config} = ObjectServer.await_init(swarm, :bad_obj2)
+    assert {:error, :rejected} = ObjectServer.await_init(swarm, :bad_obj2)
   end
 
   test "multiple concurrent callers are all released with the correct outcome" do
@@ -86,6 +86,6 @@ defmodule Genswarms.Objects.ObjectServerAwaitInitTest do
 
     results = Task.await_many(tasks, 2_000)
 
-    assert results == List.duplicate({:error, :bad_config}, 5)
+    assert results == List.duplicate({:error, :rejected}, 5)
   end
 end

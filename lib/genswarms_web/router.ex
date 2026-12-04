@@ -60,6 +60,7 @@ defmodule GenswarmsWeb.Router do
     post "/swarms/:name/pause", SwarmController, :pause
     post "/swarms/:name/resume", SwarmController, :resume
     post "/swarms/:name/restart", SwarmController, :restart
+    post "/swarms/:name/restore", SwarmController, :restore
     post "/swarms/:name/message", SwarmController, :route_message
 
     # Bulk operations
@@ -70,6 +71,8 @@ defmodule GenswarmsWeb.Router do
     get "/swarms/:swarm_name/agents/:agent_name", SwarmController, :show_agent
     post "/swarms/:swarm_name/agents/:agent_name/task", SwarmController, :send_task
     post "/swarms/:swarm_name/agents/:agent_name/restart", SwarmController, :restart_agent
+    post "/swarms/:swarm_name/agents/:agent_name/interrupt", SwarmController, :interrupt_agent
+    get "/swarms/:swarm_name/agents/:agent_name/session", SwarmController, :agent_session
     get "/swarms/:swarm_name/agents/:agent_name/history", SwarmController, :agent_history
     get "/swarms/:swarm_name/agents/:agent_name/logs", SwarmController, :agent_logs
     get "/swarms/:swarm_name/agents/:agent_name/skills", SwarmController, :agent_skills

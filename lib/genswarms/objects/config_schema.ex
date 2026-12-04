@@ -7,6 +7,8 @@ defmodule Genswarms.Objects.ConfigSchema do
   Fail-closed at every layer:
 
     * handler has no discoverable schema        → every patch rejected
+    * empty patch                               → rejected (a validated patch
+      restarts the object; an empty one must not be a free restart lever)
     * patch key absent from the schema          → rejected
     * patch key present but not `x-mutable`     → rejected
     * host-escape backend keys                  → rejected unconditionally
@@ -15,9 +17,8 @@ defmodule Genswarms.Objects.ConfigSchema do
 
   Only after a patch passes are its keys converted to atoms — the schema is
   a closed, package-authored set, so no caller-controlled atom minting at
-  the top level. Nested map keys under an approved field are atomized with
-  a hard cap on total keys (this surface sits behind the API token; the cap
-  bounds the atom table impact of a compromised operator credential).
+  the top level. Nested map keys under an approved field use existing atoms
+  only; unknown keys remain strings. Total patch keys are also bounded.
   """
 
   # deepest known package layout: <root>/lib/a/b/objects/handler.ex
@@ -36,7 +37,8 @@ defmodule Genswarms.Objects.ConfigSchema do
 
   @doc "The pure half: validate a patch against an explicit schema (nil ⇒ reject all)."
   def validate_with_schema(schema, patch) when is_map(patch) do
-    with :ok <- no_forbidden(patch),
+    with :ok <- non_empty(patch),
+         :ok <- no_forbidden(patch),
          :ok <- bounded(patch),
          {:ok, schema} <- fetch_schema(schema),
          :ok <- all_mutable(patch, schema) do
@@ -45,6 +47,12 @@ defmodule Genswarms.Objects.ConfigSchema do
   end
 
   def validate_with_schema(_schema, _patch), do: {:error, :patch_must_be_object}
+
+  # An empty patch changes nothing config-wise, but a validated patch still
+  # restarts the object with the merged config — so `{"config": {}}` would be
+  # a free restart lever for any schema-bearing object. Reject it.
+  defp non_empty(patch) when map_size(patch) == 0, do: {:error, :empty_patch}
+  defp non_empty(_patch), do: :ok
 
   defp no_forbidden(patch) do
     case Enum.filter(@forbidden_keys, &Map.has_key?(patch, &1)) do
@@ -85,12 +93,17 @@ defmodule Genswarms.Objects.ConfigSchema do
     end
   end
 
-  # keys validated against the closed schema set above; nested keys bounded
+  # Unknown nested keys remain strings, even under a schema-approved field.
   defp atomize(%{} = m), do: Map.new(m, fn {k, v} -> {to_atom(k), atomize(v)} end)
   defp atomize(l) when is_list(l), do: Enum.map(l, &atomize/1)
   defp atomize(v), do: v
 
-  defp to_atom(k) when is_binary(k), do: String.to_atom(k)
+  defp to_atom(k) when is_binary(k) do
+    String.to_existing_atom(k)
+  rescue
+    ArgumentError -> k
+  end
+
   defp to_atom(k), do: k
 
   @doc """

@@ -77,7 +77,9 @@ defmodule Genswarms.Agents.AgentProtocol do
   def decode(data) when is_binary(data) do
     case Jason.decode(data) do
       {:ok, %{"type" => type} = msg} ->
-        {:ok, normalize_message(type, msg)}
+        if text_fields?(msg),
+          do: {:ok, normalize_message(type, msg)},
+          else: {:error, :invalid_field}
 
       {:ok, _} ->
         {:error, :missing_type}
@@ -85,6 +87,8 @@ defmodule Genswarms.Agents.AgentProtocol do
       {:error, _} = error ->
         error
     end
+  rescue
+    ArgumentError -> {:error, :unknown_name}
   end
 
   @doc """
@@ -115,9 +119,7 @@ defmodule Genswarms.Agents.AgentProtocol do
 
     send_messages =
       Regex.scan(send_pattern, output)
-      |> Enum.map(fn [_full, target, content] ->
-        %{type: :send, to: String.to_atom(target), content: String.trim(content)}
-      end)
+      |> Enum.flat_map(&parse_send/1)
 
     broadcast_messages =
       Regex.scan(broadcast_pattern, output)
@@ -126,6 +128,12 @@ defmodule Genswarms.Agents.AgentProtocol do
       end)
 
     send_messages ++ broadcast_messages
+  end
+
+  defp parse_send([_full, target, content]) do
+    [%{type: :send, to: String.to_existing_atom(target), content: String.trim(content)}]
+  rescue
+    ArgumentError -> []
   end
 
   # Remove swarm message markers from output for cleaner display
@@ -200,14 +208,20 @@ defmodule Genswarms.Agents.AgentProtocol do
 
   defp normalize_message(type, msg) do
     %{
-      type: String.to_atom(type),
+      type: String.to_existing_atom(type),
       raw: msg
     }
   end
 
+  # Every field normalize_message/2 reads must be a string when present; JSON
+  # numbers, booleans, null, arrays and objects are rejected, not normalized.
+  @text_fields ~w(type to from content command state)
+  defp text_fields?(msg) do
+    Enum.all?(@text_fields, &(not Map.has_key?(msg, &1) or is_binary(msg[&1])))
+  end
+
   defp maybe_to_atom(nil), do: nil
-  defp maybe_to_atom(s) when is_binary(s), do: String.to_atom(s)
-  defp maybe_to_atom(a) when is_atom(a), do: a
+  defp maybe_to_atom(s) when is_binary(s), do: String.to_existing_atom(s)
 
   # ── turn stdout grammar ─────────────────────────────────────────────────────
   # This module is the SINGLE owner of the agent-stdout grammar: the SWARM_MSG

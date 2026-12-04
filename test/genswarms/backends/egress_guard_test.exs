@@ -8,13 +8,21 @@ defmodule Genswarms.Backends.EgressGuardTest do
       assert EgressGuard.isolated?(%{network: :isolated})
       refute EgressGuard.isolated?(%{network: :open})
       refute EgressGuard.isolated?(%{})
-      refute EgressGuard.isolated?(%{network: "isolated"})
+      refute EgressGuard.isolated?(%{network: "open"})
+      refute EgressGuard.isolated?(%{network: "my-net"})
+    end
+
+    test "accepts the JSON/YAML/REST spelling of isolation" do
+      # Data-only configs (`Loader`, `POST /api/swarms/:s/agents`) keep the
+      # value as a string; it must not silently mean "open network".
+      assert EgressGuard.isolated?(%{network: "isolated"})
     end
   end
 
   describe "bwrap_net_args/1" do
     test "drops the net namespace only under isolation" do
       assert EgressGuard.bwrap_net_args(%{network: :isolated}) == ["--unshare-net"]
+      assert EgressGuard.bwrap_net_args(%{network: "isolated"}) == ["--unshare-net"]
       assert EgressGuard.bwrap_net_args(%{network: :open}) == []
       # default (no key) must keep current behavior — network stays available
       assert EgressGuard.bwrap_net_args(%{}) == []
@@ -85,13 +93,41 @@ defmodule Genswarms.Backends.EgressGuardTest do
                EgressGuard.resolve_allowed_endpoint(%{endpoint: "https://evil.test/v1"})
     end
 
-    test "allowed_endpoint_hosts includes the server host and configured hosts" do
-      System.put_env("GENSWARMS_ALLOWED_ENDPOINTS", "Foo.Example.COM ,bar.test")
-      hosts = EgressGuard.allowed_endpoint_hosts()
-      assert "llm.server.test" in hosts
-      # normalized to lowercase + trimmed
-      assert "foo.example.com" in hosts
-      assert "bar.test" in hosts
+    test "allowed_endpoints pins the server host to its port; configured hosts may carry one" do
+      System.put_env(
+        "GENSWARMS_ALLOWED_ENDPOINTS",
+        "Foo.Example.COM ,bar.test:8443, [::1]:11434, bad:, bad:0, bad:x, u@bad, bad/p"
+      )
+
+      assert EgressGuard.allowed_endpoints() == [
+               {"llm.server.test", 443},
+               # normalized to lowercase + trimmed; a bare host allows any port
+               {"foo.example.com", :any},
+               {"bar.test", 8443},
+               {"::1", 11434}
+             ]
+    end
+
+    test "the server's own host on another port is rejected" do
+      System.put_env("SUBZEROCLAW_ENDPOINT", "http://localhost:11434/v1/chat")
+
+      assert {:ok, _} =
+               EgressGuard.resolve_allowed_endpoint(%{endpoint: "http://LOCALHOST:11434/x"})
+
+      assert {:error, {:endpoint_not_allowed, _}} =
+               EgressGuard.resolve_allowed_endpoint(%{endpoint: "http://localhost:4000/api"})
+    end
+
+    test "a host:port entry allows that port only; a bare host allows any port" do
+      System.put_env("GENSWARMS_ALLOWED_ENDPOINTS", "pinned.test:8443,open.test")
+
+      assert {:ok, _} =
+               EgressGuard.resolve_allowed_endpoint(%{endpoint: "https://pinned.test:8443"})
+
+      assert {:error, {:endpoint_not_allowed, _}} =
+               EgressGuard.resolve_allowed_endpoint(%{endpoint: "https://pinned.test/v1"})
+
+      assert {:ok, _} = EgressGuard.resolve_allowed_endpoint(%{endpoint: "http://open.test:9/v1"})
     end
 
     test "start_forwarder refuses a disallowed endpoint without writing .curlrc" do
@@ -203,7 +239,12 @@ defmodule Genswarms.Backends.EgressGuardTest do
   describe "start_forwarder/2 + stop_forwarder/1" do
     setup do
       # A clean, comma-free workspace path (like the real /tmp/szc-workspace/<id>).
-      ws = Path.join(System.tmp_dir!(), "szc_egress_guard_test")
+      ws =
+        Path.join(
+          System.tmp_dir!(),
+          "szc_egress_guard_test_#{System.unique_integer([:positive])}"
+        )
+
       File.rm_rf!(ws)
       File.mkdir_p!(ws)
 
@@ -224,16 +265,24 @@ defmodule Genswarms.Backends.EgressGuardTest do
 
       case result do
         {:ok, guard} ->
-          # .curlrc was injected so the agent's curl uses the socket
-          assert File.read!(Path.join(ws, ".curlrc")) =~ "unix-socket"
-          assert guard.socket_path == Path.join(ws, ".llm.sock")
+          os_pid = guard.os_pid
 
-          # the forwarder actually came up and created the listener socket
-          wait_for_socket(guard.socket_path)
-          assert File.exists?(guard.socket_path)
+          try do
+            # .curlrc was injected so the agent's curl uses the socket
+            assert File.read!(Path.join(ws, ".curlrc")) =~ "unix-socket"
+            assert guard.socket_path == Path.join(ws, ".llm.sock")
+            assert is_integer(os_pid) and os_pid > 0
 
-          EgressGuard.stop_forwarder(guard)
+            # the forwarder actually came up and created the listener socket
+            wait_for_socket(guard.socket_path)
+            assert File.exists?(guard.socket_path)
+            assert os_process_alive?(os_pid)
+          after
+            EgressGuard.stop_forwarder(guard)
+          end
+
           refute File.exists?(guard.socket_path)
+          refute os_process_alive?(os_pid)
 
         {:error, :socat_not_found} ->
           # environment without socat — the pure invariants above still cover it
@@ -259,6 +308,19 @@ defmodule Genswarms.Backends.EgressGuardTest do
     else
       Process.sleep(20)
       wait_for_socket(path, attempts - 1)
+    end
+  end
+
+  defp os_process_alive?(pid) do
+    case System.find_executable("kill") do
+      nil ->
+        false
+
+      kill ->
+        match?(
+          {_, 0},
+          System.cmd(kill, ["-0", Integer.to_string(pid)], stderr_to_stdout: true)
+        )
     end
   end
 end

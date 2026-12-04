@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Genswarms is an Elixir/OTP orchestrator for managing swarms of AI agents with pluggable backends (Local/Docker/Apple container/SSH/Bwrap/Mock), arbitrary directed graph topologies, per-agent skills with template variable resolution, file-based messaging (inbox/outbox), and fault tolerance via OTP supervision trees.
+Genswarms is an Elixir/OTP orchestrator for managing swarms of AI agents with pluggable backends (Local/Tmux TUI/Docker/Apple container/SSH/Bwrap/Mock), arbitrary directed graph topologies, per-agent skills with template variable resolution, file-based messaging (inbox/outbox), and fault tolerance via OTP supervision trees.
 
 Full user/developer documentation lives in [`docs/`](docs/README.md) (configuration DSL, CLI, REST/WebSocket APIs, backends, observability, etc.). This file is the quick-reference for working in the codebase.
 
@@ -95,31 +95,11 @@ mix genswarms.test --steps 3          # Steps for .sim examples
 
 ## Architecture
 
-```
-Application
-    │
-    ├── SwarmManager (GenServer) ─── manages swarm lifecycle
-    │       │
-    │       ├── Registry ─── tracks agent/object processes
-    │       ├── Router ─── inter-agent message routing via topology
-    │       ├── SkillsManager ─── ETS-backed skill file management
-    │       └── AgentDynamicSupervisor
-    │               │
-    │               └── AgentServer (per agent)
-    │                       ├── Backend (Local Port / Docker / Apple container / SSH / Bwrap / Mock)
-    │                       └── LogWatcher (polls logs + .outbox/ for routing)
-    │
-    ├── ObjectSupervisor ─── manages non-agentic Elixir objects
-    │       └── ObjectServer (per object)
-    │
-    ├── Phoenix (REST API + WebSocket only, no HTML)
-    │
-    ├── SwarmRegistry (SQLite) ─── cross-process state & task queue
-    │
-    ├── LogStore (ETS) ─── centralized event logging
-    │
-    └── Telemetry
-```
+See [`docs/architecture.md`](docs/architecture.md) for the supervision tree.
+`SwarmManager`, `Router`, `SkillsManager`, and the registry are application-level
+siblings. All swarms' agents and objects share one dynamic supervisor, keyed by
+`{swarm_name, name}`. The Phoenix endpoint is optional and starts dynamically;
+`SwarmRegistry` is a stateless SQLite helper, not a supervised process.
 
 ### API-First Architecture
 
@@ -173,8 +153,10 @@ API Server (Phoenix)                 Daemon Process (genswarms start)
 | `SSHBackend` | `lib/genswarms/backends/ssh_backend.ex` | SSH remote execution |
 | `ObjectHandler` | `lib/genswarms/objects/object_handler.ex` | Behaviour for custom objects |
 | `ObjectServer` | `lib/genswarms/objects/object_server.ex` | GenServer wrapper for object handlers (supports :send_many) |
+| `JevCron` | `lib/genswarms/objects/jev_cron/jev_cron.ex` | Built-in object: on a timer/message, Jev (`/v1/decisions`) picks one configured action (templated sends, memory changes) |
 | `LogWatcher` | `lib/genswarms/agents/log_watcher.ex` | Polls agent logs + .outbox/ for message routing |
 | `BwrapBackend` | `lib/genswarms/backends/bwrap_backend.ex` | Bubblewrap sandbox backend |
+| `TmuxBackend` | `lib/genswarms/backends/tmux_backend.ex` | Persistent Codex/Claude/OpenCode TUI panes with host, per-agent Docker, or per-agent bwrap runners |
 | `Loader` | `lib/genswarms/config/loader.ex` | Loads .exs/.json/.yaml configs |
 | `CLI` | `lib/genswarms/cli/cli.ex` | Main escript entry point |
 | `SwarmRegistry` | `lib/genswarms/cli/swarm_registry.ex` | SQLite-backed cross-process state & task queue |
@@ -276,7 +258,14 @@ Swarm configs define agents, objects, and topology. Supports `.exs`, `.json`, `.
 }
 ```
 
-Backend types: `:local`, `{:docker, "name"}`, `{:docker, "name", %{opts}}`, `:apple_container`, `{:apple_container, "image"}`, `{:apple_container, "image", %{opts}}`, `{:ssh, "user@host"}`, `{:ssh, "user@host", %{opts}}`, `:bwrap`, `{:bwrap, %{opts}}`, `:mock`, `{:mock, %{script: [...]}}`
+Backend types: `:local`, `{:tmux, :codex | :claude | :opencode}`, `{:tmux, client, %{opts}}`, `{:docker, "name"}`, `{:docker, "name", %{opts}}`, `:apple_container`, `{:apple_container, "image"}`, `{:apple_container, "image", %{opts}}`, `{:ssh, "user@host"}`, `{:ssh, "user@host", %{opts}}`, `:bwrap`, `{:bwrap, %{opts}}`, `:mock`, `{:mock, %{script: [...]}}`
+
+Tmux options may select `runner: :host | :docker | :bwrap`. tmux stays on the
+trusted host; Docker/bwrap isolate the pane command per agent. Docker defaults
+to `client_source: :runtime` (the image contains the client); bwrap defaults to
+`:host_nix` (the selected host client's Nix closure is mounted read-only).
+Interactive runners support `network: :none`, but reject the
+subzeroclaw-specific `network: :isolated` LLM-forwarding mode.
 
 ### Backend Config Separation
 
@@ -299,7 +288,7 @@ For agents, recognized backend keys are separated from domain keys in agent conf
 }
 ```
 
-Backend keys include: `workspace`, `container_name`, `env`, `volumes`, `cmd`, `extra_path`, `extra_ro_binds`, `extra_rw_binds`, `extra_env`, `memory_limit`, `memory_swap`, `cpu_limit`, `cpu_shares`, `pids_limit`, `tasks_max`, `subzeroclaw_path`, `subzeroclaw_src`, `presets`, `network`
+Backend keys include: `workspace`, `container_name`, `env`, `volumes`, `cmd`, `extra_path`, `extra_ro_binds`, `extra_rw_binds`, `extra_env`, `memory_limit`, `memory_swap`, `cpu_limit`, `cpu_shares`, `pids_limit`, `tasks_max`, `subzeroclaw_path`, `subzeroclaw_src`, `presets`, `network`, and the tmux/client keys documented in `docs/backends.md`.
 
 ### Network Isolation (`network: :isolated`)
 
@@ -308,7 +297,7 @@ namespace; docker uses a normal bridge) and can therefore reach the orchestrator
 API on `localhost`/the host plus the open internet. Set `network: :isolated` in
 an agent's `config` to contain that (supported on **bwrap** and **docker**; Apple
 `container` fails closed because it does not expose matching egress-forwarding
-semantics):
+semantics; `:local` and `:ssh` cannot isolate and reject it at config validation):
 
 ```elixir
 %{name: :researcher, backend: :bwrap,            config: %{network: :isolated}}
@@ -348,8 +337,9 @@ object — both ends must share one kernel:
 
 Endpoint allowlist: the forwarder destination is the resolved endpoint, and a
 per-agent `:endpoint` is attacker-influenceable (dynamic add-agent API). So a
-per-agent endpoint is honored only if its host is allowlisted — the server's own
-endpoint host, or `GENSWARMS_ALLOWED_ENDPOINTS` (comma-separated hosts). The
+per-agent endpoint is honored only if it is allowlisted — the server's own
+endpoint host *on its own port*, or a `GENSWARMS_ALLOWED_ENDPOINTS` entry
+(comma-separated; `host` = any port, `host:port` = that port only). The
 operator's env/default endpoint is always trusted. An isolated agent with a
 disallowed endpoint fails to start (fail closed), never forwarding to an arbitrary
 host.
@@ -377,6 +367,8 @@ already ends in the template name, otherwise the replica name is appended).
 | `SUBZEROCLAW_MODEL` | Default model (e.g., `anthropic/claude-sonnet-4`) |
 | `SUBZEROCLAW_PATH` | Path to subzeroclaw binary |
 | `SUBZEROCLAW_MOCK_SCRIPT` | Path to mock script JSON (skips LLM API calls, passed through to bwrap) |
+| `GENSWARMS_JEV_ENDPOINT` | Router base URL for `JevCron` decisions (`/v1/decisions`) |
+| `GENSWARMS_JEV_API_KEY` | Bearer key for `JevCron` decisions (never in config) |
 | `SECRET_KEY_BASE` | Phoenix secret (production) |
 | `PORT` | HTTP port (default: 4000) |
 | `SWARM_TOPOLOGY` | (Container only) Comma-separated list of connected targets for `swarm-msg list` |

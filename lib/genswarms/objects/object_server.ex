@@ -97,6 +97,14 @@ defmodule Genswarms.Objects.ObjectServer do
     GenServer.cast(via_tuple(swarm_name, object_name), {:deliver_message, from, content})
   end
 
+  @doc "Delivers an engine-completed reply with host-only task context to a native sink."
+  def deliver_agent_reply(swarm_name, object_name, from, text, context) do
+    GenServer.cast(
+      via_tuple(swarm_name, object_name),
+      {:deliver_agent_reply, from, text, context}
+    )
+  end
+
   @doc """
   Delivers a synchronous ask from an agent (`swarm-msg ask` → `Router.ask/5`).
 
@@ -277,8 +285,7 @@ defmodule Genswarms.Objects.ObjectServer do
     %{state | init_waiters: [], init_error: init_error}
   end
 
-  @impl true
-  def handle_info(:init_object, %{mode: :native} = state) do
+  defp initialize_native(state) do
     Logger.info(
       "[#{state.swarm_name}/#{state.name}] Initializing native object handler #{state.handler}"
     )
@@ -359,13 +366,8 @@ defmodule Genswarms.Objects.ObjectServer do
              :ok
            )}
 
-        {:error, reason} ->
-          Logger.error(
-            "[#{state.swarm_name}/#{state.name}] Failed to initialize handler: #{inspect(reason)}"
-          )
-
-          emit_telemetry(:object_error, state, %{reason: inspect(reason), phase: :init})
-          {:noreply, resolve_init(%{state | state: :error}, {:error, reason})}
+        {:error, _reason} ->
+          initialization_failed(state, :rejected)
       end
     else
       Logger.error("[#{state.swarm_name}/#{state.name}] No handler specified for native object")
@@ -377,6 +379,15 @@ defmodule Genswarms.Objects.ObjectServer do
 
       {:noreply, resolve_init(%{state | state: :error}, {:error, :no_handler})}
     end
+  end
+
+  @impl true
+  def handle_info(:init_object, %{mode: :native} = state) do
+    initialize_native(state)
+  rescue
+    _ -> initialization_failed(state, :exception)
+  catch
+    kind, _ -> initialization_failed(state, kind)
   end
 
   def handle_info(:init_object, %{mode: :process} = state) do
@@ -614,11 +625,34 @@ defmodule Genswarms.Objects.ObjectServer do
     {:reply, {:error, :not_an_agent}, state}
   end
 
+  def handle_call({:send_task, _task, _context}, _from, state) do
+    {:reply, {:error, :not_an_agent}, state}
+  end
+
   def handle_call({:update_skill, _name, _content}, _from, state) do
     {:reply, {:error, :not_an_agent}, state}
   end
 
   @impl true
+  def handle_cast({:deliver_agent_reply, from, text, context}, state) do
+    if state.mode == :native and state.state != :error and
+         function_exported?(state.handler, :handle_agent_reply, 4) do
+      handle_native_message(
+        from,
+        text,
+        %{state | state: :working, last_activity: DateTime.utc_now()},
+        {:agent_reply, context}
+      )
+    else
+      Logger.warning(
+        "[#{state.swarm_name}/#{state.name}] Refused context-bearing agent reply: sink unavailable or unsupported"
+      )
+
+      emit_telemetry(:agent_reply_refused, state, %{from: from})
+      {:noreply, state}
+    end
+  end
+
   def handle_cast({:deliver_message, from, content}, state) do
     if state.state == :error do
       Logger.warning(
@@ -806,12 +840,21 @@ defmodule Genswarms.Objects.ObjectServer do
   # undiagnosable in a container. Contain the crash, log it WITH the
   # stacktrace where operators can query it, and keep the state the failed
   # call never replaced.
-  defp handle_native_message(from, content, state) do
+  defp handle_native_message(from, content, state, delivery \\ :message) do
     result =
       try do
+        returned =
+          case delivery do
+            :message ->
+              state.handler.handle_message(from, content, state.handler_state)
+
+            {:agent_reply, context} ->
+              state.handler.handle_agent_reply(from, content, context, state.handler_state)
+          end
+
         {:ok,
          dispatch_handler_return(
-           state.handler.handle_message(from, content, state.handler_state),
+           returned,
            state
          )}
       rescue
@@ -987,11 +1030,8 @@ defmodule Genswarms.Objects.ObjectServer do
     content = Map.get(response, "content", "")
 
     case action do
-      "reply" when not is_nil(to) ->
-        route_message(state.swarm_name, state.name, String.to_atom(to), content)
-
-      "send" when not is_nil(to) ->
-        route_message(state.swarm_name, state.name, String.to_atom(to), content)
+      action when action in ["reply", "send"] and is_binary(to) ->
+        route_process_message(state, to, content)
 
       "broadcast" ->
         Router.broadcast(state.swarm_name, state.name, content)
@@ -1002,6 +1042,15 @@ defmodule Genswarms.Objects.ObjectServer do
 
     new_state = %{state | buffer: "", state: :idle, message_count: state.message_count + 1}
     {:noreply, new_state}
+  end
+
+  defp route_process_message(state, to, content) do
+    route_message(state.swarm_name, state.name, String.to_existing_atom(to), content)
+  rescue
+    ArgumentError ->
+      Logger.warning(
+        "[#{state.swarm_name}/#{state.name}] Dropping unknown target: #{inspect(String.slice(to, 0, 100))}"
+      )
   end
 
   defp route_message(swarm_name, from, to, content) do
@@ -1021,6 +1070,15 @@ defmodule Genswarms.Objects.ObjectServer do
 
     # Route is now async (cast), always returns :ok
     Router.route(swarm_name, from, to, content)
+  end
+
+  defp initialization_failed(state, kind) do
+    # Keep a failed init queryable instead of repeatedly restarting the handler.
+    # Exception/throw values may contain credentials or full domain config.
+    Logger.error("[#{state.swarm_name}/#{state.name}] Object initialization failed (#{kind})")
+    emit_telemetry(:object_error, state, %{phase: :init, failure_kind: kind})
+    # Release callers blocked in await_init/3 with the sanitized kind only.
+    {:noreply, resolve_init(%{state | state: :error}, {:error, kind})}
   end
 
   defp emit_telemetry(event, state, metadata) do
