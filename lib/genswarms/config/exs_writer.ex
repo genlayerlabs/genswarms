@@ -79,6 +79,17 @@ defmodule Genswarms.Config.ExsWriter do
   # a placeholder. Walks nested maps/lists/tuples so secrets inside backend opts
   # and extra_env are caught too. The snapshot deliberately does not round-trip
   # the real secret — the operator restores it via env (e.g. SUBZEROCLAW_API_KEY).
+  #
+  # Structs (e.g. a runtime client passed in config) don't implement Enumerable,
+  # so they can't go through Map.new/2. Redact their fields as a plain map and
+  # restore the struct tag, so secrets inside them are still caught.
+  defp redact_secrets(%module{} = struct) do
+    struct
+    |> Map.from_struct()
+    |> redact_secrets()
+    |> Map.put(:__struct__, module)
+  end
+
   defp redact_secrets(map) when is_map(map) do
     Map.new(map, fn {k, v} ->
       if sensitive_key?(k), do: {k, @redaction_placeholder}, else: {k, redact_secrets(v)}

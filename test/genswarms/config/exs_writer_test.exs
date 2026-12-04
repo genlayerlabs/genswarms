@@ -142,4 +142,43 @@ defmodule Genswarms.Config.ExsWriterTest do
     assert src =~ "~/.ssh/id"
     assert src =~ "[REDACTED]"
   end
+
+  # A downstream app can pass a runtime struct (e.g. an API client) in agent
+  # config. Structs don't implement Enumerable, so walking one with Map.new/2
+  # used to raise Protocol.UndefinedError and crash the snapshot.
+  defmodule FakeClient do
+    defstruct [:base_url, :api_key]
+  end
+
+  test "structs in agent config do not crash the snapshot and still get redacted" do
+    src =
+      source([
+        %{
+          name: :w,
+          backend:
+            {:docker, "img", %{client: %FakeClient{base_url: "https://x", api_key: "sk-S"}}},
+          config: %{
+            client: %FakeClient{base_url: "https://api.example.com", api_key: "sk-STRUCT"},
+            endpoint: %URI{scheme: "https", host: "example.com"}
+          }
+        }
+      ])
+
+    refute src =~ "sk-STRUCT"
+    refute src =~ "sk-S\""
+    assert src =~ "[REDACTED]"
+    assert src =~ "https://api.example.com"
+    assert src =~ "example.com"
+  end
+
+  test "structs keep their type through redaction" do
+    src =
+      source([
+        %{name: :w, backend: :local, config: %{client: %FakeClient{api_key: "sk-T"}}}
+      ])
+
+    {snapshot, _} = Code.eval_string(src)
+    [agent] = snapshot.agents
+    assert %FakeClient{api_key: "[REDACTED]"} = agent.config.client
+  end
 end
