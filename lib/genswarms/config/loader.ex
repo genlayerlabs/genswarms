@@ -175,6 +175,8 @@ defmodule Genswarms.Config.Loader do
 
   defp normalize_agent_backend(agent), do: agent
 
+  defp deep_atomize_keys(%_{} = struct, _key_fun), do: struct
+
   defp deep_atomize_keys(map, key_fun) when is_map(map) do
     Map.new(map, fn
       {k, v} when is_binary(k) -> {key_fun.(k), deep_atomize_keys(v, key_fun)}

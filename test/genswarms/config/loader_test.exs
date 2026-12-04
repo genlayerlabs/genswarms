@@ -230,5 +230,22 @@ defmodule Genswarms.Config.LoaderTest do
     test "returns error for non-existent file" do
       assert {:error, {:file_not_found, _}} = Loader.load("/nonexistent/path.exs")
     end
+
+    @tag :tmp_dir
+    test "preserves opaque runtime structs in trusted Elixir config", %{tmp_dir: dir} do
+      path = Path.join(dir, "loader_struct.exs")
+
+      File.write!(path, """
+      %{
+        name: "test-swarm",
+        agents: [%{name: :agent1, backend: :local}],
+        topology: [],
+        options: %{opaque: %URI{scheme: "https", host: "example.com"}}
+      }
+      """)
+
+      assert {:ok, config} = Loader.load(path)
+      assert %URI{scheme: "https", host: "example.com"} = config.options.opaque
+    end
   end
 end
