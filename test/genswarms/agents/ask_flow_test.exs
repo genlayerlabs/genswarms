@@ -154,6 +154,13 @@ defmodule Genswarms.Agents.AskFlowTest do
 
   defp reply_path(ws, corr), do: Path.join([ws, ".inbox", "replies", corr <> ".json"])
 
+  # The watcher deletes an outbox file just after dispatching it.
+  defp assert_outbox_drained(outbox) do
+    assert Enum.any?(1..50, fn _ ->
+             Path.wildcard(Path.join(outbox, "*.json")) == [] or (Process.sleep(20) && false)
+           end)
+  end
+
   defp await_reply(ws, corr, timeout_ms \\ 3_000) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_await(reply_path(ws, corr), deadline)
@@ -199,7 +206,7 @@ defmodule Genswarms.Agents.AskFlowTest do
     # The ask did NOT arm the async-ordering guard...
     refute awaiting?(swarm, :alpha)
     # ...and the outbox file was consumed.
-    assert Path.wildcard(Path.join(outbox, "*.json")) == []
+    assert_outbox_drained(outbox)
   end
 
   test "contrast: a PLAIN send to a reply-expecting object sets awaiting_reply",
@@ -311,7 +318,8 @@ defmodule Genswarms.Agents.AskFlowTest do
     assert_receive {:recorded, :alpha, "plain hello"}, 3_000
 
     # routed as a send: consumed, and no reply file materialized anywhere
-    assert Path.wildcard(Path.join(outbox, "*.json")) == []
+    assert_outbox_drained(outbox)
+
     assert Path.wildcard(Path.join([ws, ".inbox", "replies", "*.json"])) == []
   end
 
