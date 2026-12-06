@@ -823,15 +823,14 @@ defmodule Genswarms.Backends.BwrapBackend do
 
     # extra_env is NOT in the argv: it reaches the sandbox through the private
     # file written by setup_extra_env_file/2 (argv is readable via /proc).
-    # Re-bind that file after extra_ro_binds so a bind over /run or
-    # /run/secrets cannot hide it: it lands on top, or bwrap fails loudly.
-    # upper/ is the seed layer in both :cgroup and :rootless modes.
-    env_file = Path.join([overlay_dir, "upper", "run", "secrets", "genswarms-env"])
-
+    # Re-bind that file and the API key file after extra_ro_binds so a bind
+    # over /run or /run/secrets cannot hide them: they land on top, or bwrap
+    # fails loudly. upper/ is the seed layer in both :cgroup and :rootless modes.
     env_file_args =
-      if File.exists?(env_file),
-        do: ["--ro-bind", env_file, "/run/secrets/genswarms-env"],
-        else: []
+      Enum.flat_map(["genswarms-env", "subzeroclaw-api-key"], fn secret ->
+        file = Path.join([overlay_dir, "upper", "run", "secrets", secret])
+        if File.exists?(file), do: ["--ro-bind", file, "/run/secrets/" <> secret], else: []
+      end)
 
     cmd_args =
       [

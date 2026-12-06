@@ -352,6 +352,28 @@ defmodule Genswarms.Backends.BwrapBackendTest do
       refute Enum.any?(args, &String.contains?(&1, payload))
     end
 
+    test "re-binds the API key file after extra_ro_binds, value-free" do
+      overlay =
+        Path.join(System.tmp_dir!(), "bwrap-keybind-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf!(overlay) end)
+      file = Path.join([overlay, "upper", "run", "secrets", "subzeroclaw-api-key"])
+      File.mkdir_p!(Path.dirname(file))
+      File.write!(file, "sk-test-not-a-key")
+      args = args_for(overlay_dir: overlay, config: %{extra_ro_binds: [{overlay, "/run"}]})
+
+      bind_idx = Enum.find_index(args, &(&1 == file))
+
+      assert Enum.slice(args, bind_idx - 1, 3) == [
+               "--ro-bind",
+               file,
+               "/run/secrets/subzeroclaw-api-key"
+             ]
+
+      assert bind_idx > Enum.find_index(args, &(&1 == "/run"))
+      refute Enum.any?(args, &String.contains?(&1, "sk-test-not-a-key"))
+    end
+
     test "malicious sandbox_id (hostname) stays a single literal argv element" do
       payload = "host; touch /tmp/x"
       args = args_for(sandbox_id: payload)
