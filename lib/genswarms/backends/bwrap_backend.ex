@@ -510,6 +510,20 @@ defmodule Genswarms.Backends.BwrapBackend do
   # szc-wrapper exports before anything else, so precedence is unchanged.
   # Names must be shell identifiers (the wrapper `export`s them); nil/false
   # values are skipped as before. MUST run pre-mount (see the seed callback).
+  #
+  # Bash owns some names: under --setenv it reset, ignored or made them read-only
+  # at startup, but the wrapper's `export` would crash (OPTIND="a b"), error, or
+  # change the wrapper itself (IFS, GLOBIGNORE). Measured on bash 5.2 and 5.3;
+  # they never reached the agent as given, so drop them. Plus the loader's own
+  # loop variable.
+  @bash_owned_env ~w(
+    BASH BASHOPTS BASHPID BASH_ALIASES BASH_ARGC BASH_ARGV BASH_ARGV0 BASH_CMDS
+    BASH_COMMAND BASH_EXECUTION_STRING BASH_LINENO BASH_MONOSECONDS BASH_SOURCE
+    BASH_SUBSHELL BASH_VERSINFO BASH_VERSION COMP_WORDBREAKS DIRSTACK
+    EPOCHREALTIME EPOCHSECONDS EUID FUNCNAME GLOBIGNORE GROUPS HISTCMD IFS LINENO
+    OLDPWD OPTERR OPTIND PIPESTATUS PPID PS1 PS2 PWD RANDOM SECONDS SHELLOPTS
+    SHLVL SRANDOM UID _ _genswarms_env_kv
+  )
   def setup_extra_env_file(overlay_dir, config) do
     entries =
       config
@@ -523,8 +537,11 @@ defmodule Genswarms.Backends.BwrapBackend do
             []
 
           not Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_]*\z/, name) or
-              String.contains?(value, <<0>>) ->
-            Logger.warning("bwrap: dropping extra_env entry #{inspect(name)} (bad name or NUL)")
+            name in @bash_owned_env or String.contains?(value, <<0>>) ->
+            Logger.warning(
+              "bwrap: dropping extra_env entry #{inspect(name)} (bad or reserved name, or NUL)"
+            )
+
             []
 
           true ->
@@ -806,6 +823,15 @@ defmodule Genswarms.Backends.BwrapBackend do
 
     # extra_env is NOT in the argv: it reaches the sandbox through the private
     # file written by setup_extra_env_file/2 (argv is readable via /proc).
+    # Re-bind that file after extra_ro_binds so a bind over /run or
+    # /run/secrets cannot hide it: it lands on top, or bwrap fails loudly.
+    # upper/ is the seed layer in both :cgroup and :rootless modes.
+    env_file = Path.join([overlay_dir, "upper", "run", "secrets", "genswarms-env"])
+
+    env_file_args =
+      if File.exists?(env_file),
+        do: ["--ro-bind", env_file, "/run/secrets/genswarms-env"],
+        else: []
 
     cmd_args =
       [
@@ -834,7 +860,7 @@ defmodule Genswarms.Backends.BwrapBackend do
       end
 
     args ++
-      net_args ++ extra_bind_args ++ rest_args ++ curl_env_args ++ cmd_args
+      net_args ++ extra_bind_args ++ env_file_args ++ rest_args ++ curl_env_args ++ cmd_args
   end
 
   defp build_env(name, config) do

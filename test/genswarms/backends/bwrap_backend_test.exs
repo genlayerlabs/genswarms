@@ -324,6 +324,34 @@ defmodule Genswarms.Backends.BwrapBackendTest do
       refute "PER_USER_ID" in args
     end
 
+    test "re-binds the extra_env file after extra_ro_binds, value-free" do
+      overlay =
+        Path.join(System.tmp_dir!(), "bwrap-envbind-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf!(overlay) end)
+      File.mkdir_p!(overlay)
+      file = Path.join([overlay, "upper", "run", "secrets", "genswarms-env"])
+      payload = "tg:123456789:0"
+      config = %{extra_env: %{"PER_USER_ID" => payload}, extra_ro_binds: [{overlay, "/run"}]}
+
+      # No file yet (fake overlay dirs in the other tests): no bind.
+      refute file in args_for(overlay_dir: overlay, config: config)
+
+      :ok = BwrapBackend.setup_extra_env_file(overlay, config)
+      args = args_for(overlay_dir: overlay, config: config)
+
+      bind_idx = Enum.find_index(args, &(&1 == file))
+
+      assert Enum.slice(args, bind_idx - 1, 3) == [
+               "--ro-bind",
+               file,
+               "/run/secrets/genswarms-env"
+             ]
+
+      assert bind_idx > Enum.find_index(args, &(&1 == "/run"))
+      refute Enum.any?(args, &String.contains?(&1, payload))
+    end
+
     test "malicious sandbox_id (hostname) stays a single literal argv element" do
       payload = "host; touch /tmp/x"
       args = args_for(sandbox_id: payload)
@@ -411,6 +439,12 @@ defmodule Genswarms.Backends.BwrapBackendTest do
       assert Bitwise.band(File.stat!(Path.dirname(path)).mode, 0o777) == 0o700
     end
 
+    test "drops bash-owned names and the loader's loop variable", %{overlay: overlay, path: path} do
+      env = %{"OPTIND" => "two words", "IFS" => "x", "_genswarms_env_kv" => "v", "kv" => "ok"}
+      assert :ok = BwrapBackend.setup_extra_env_file(overlay, %{extra_env: env})
+      assert File.read!(path) == "kv=ok\0"
+    end
+
     test "writes nothing without extra_env", %{overlay: overlay, path: path} do
       assert :ok = BwrapBackend.setup_extra_env_file(overlay, %{})
       refute File.exists?(path)
@@ -432,6 +466,19 @@ defmodule Genswarms.Backends.BwrapBackendTest do
         {out, 0} = System.cmd("bash", ["-c", loader <> ~s(printf '%s' "$GS_T")])
         assert out == value
         refute File.exists?(marker)
+      end
+
+      test "#{wrapper} loader keeps kv, prints nothing, leaks no loop var",
+           %{overlay: overlay, path: path} do
+        src = File.read!(Path.join(:code.priv_dir(:genswarms), unquote(wrapper)))
+        [loader] = Regex.run(~r/^ENV_FILE=.*?\nfi\n/ms, src)
+        env = %{"kv" => "hello", "OPTIND" => "two words", "LC_ALL" => "bad locale"}
+        :ok = BwrapBackend.setup_extra_env_file(overlay, %{extra_env: env})
+        loader = String.replace(loader, "/run/secrets/genswarms-env", path)
+        probe = ~s(printf '%s|%s|%s' "$kv" "${_genswarms_env_kv-unset}" "$OPTIND")
+
+        {out, 0} = System.cmd("bash", ["-c", loader <> probe], stderr_to_stdout: true)
+        assert out == "hello|unset|1"
       end
     end
   end

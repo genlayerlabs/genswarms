@@ -12,7 +12,10 @@
 # so the assignments below still win.
 ENV_FILE=/run/secrets/genswarms-env
 if [ -r "$ENV_FILE" ]; then
-    while IFS= read -r -d '' kv; do export "$kv"; done < "$ENV_FILE"
+    while IFS= read -r -d '' _genswarms_env_kv; do
+        export "$_genswarms_env_kv"
+    done < "$ENV_FILE" 2>/dev/null # never echo a value (e.g. a bad LC_ALL)
+    unset _genswarms_env_kv
 fi
 
 AGENT_NAME="$1"

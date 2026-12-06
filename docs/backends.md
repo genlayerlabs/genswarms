@@ -495,7 +495,7 @@ Bwrap config separates backend keys (which control the sandbox) from domain keys
 | `workspace` | Host dir bound at `/workspace` | `/tmp/szc-workspace/{sandbox_id}` |
 | `extra_path` | Extra dirs prepended to `PATH` inside the sandbox | `[]` |
 | `extra_ro_binds` | Read-only mounts as `[{host_path, container_path}]` | `[]` |
-| `extra_env` | Extra environment variables (a map) injected into the sandbox (bwrap: via a private file, never the argv; names must be shell identifiers) | `%{}` |
+| `extra_env` | Extra environment variables (a map) injected into the sandbox (bwrap: via a private file, never the argv; names must be shell identifiers, and bash-owned ones like `IFS` or `OPTIND` are dropped) | `%{}` |
 | `memory_limit` | cgroup memory cap | `"256M"` |
 | `cpu_shares` | cgroup CPU shares | `100` |
 | `tasks_max` | Max tasks/processes in the cgroup (`:cgroup` mode only) | `50` |
