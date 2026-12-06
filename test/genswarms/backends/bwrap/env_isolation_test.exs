@@ -50,7 +50,7 @@ defmodule Genswarms.Backends.Bwrap.EnvIsolationTest do
     end
   end
 
-  defp production_env_argv do
+  defp production_env_argv(config \\ %{extra_env: %{"GENSWARMS_ALLOWED" => "allowed-value"}}) do
     args =
       BwrapBackend.build_bwrap_args(
         "sentinel-agent",
@@ -58,7 +58,7 @@ defmodule Genswarms.Backends.Bwrap.EnvIsolationTest do
         nil,
         "/tmp/workspace",
         [:base],
-        %{extra_env: %{"GENSWARMS_ALLOWED" => "allowed-value"}},
+        config,
         ["--ro-bind", "/nix/store", "/nix/store"]
       )
 
@@ -110,7 +110,43 @@ defmodule Genswarms.Backends.Bwrap.EnvIsolationTest do
 
       assert inside =~ "PATH="
       assert inside =~ "HOME=/root"
-      assert inside =~ "GENSWARMS_ALLOWED=allowed-value"
+      # extra_env travels in a private file the wrapper loads, not in argv.
+      refute inside =~ "GENSWARMS_ALLOWED="
+    end
+  end
+
+  @tag :bwrap
+  test "extra_env reaches the sandboxed process via the env file, byte-exact", ctx do
+    if Map.get(ctx, :skip) do
+      IO.puts("Skipping: bwrap or user namespaces unavailable in this environment")
+    else
+      overlay =
+        Path.join(System.tmp_dir!(), "bwrap-envfile-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf!(overlay) end)
+
+      value = "x y; $(echo EVAL) `echo EVAL` 'q' \"d\" $HOME =z\nline2"
+      config = %{extra_env: %{"GENSWARMS_ALLOWED" => value}}
+      :ok = BwrapBackend.setup_extra_env_file(overlay, config)
+      file = Path.join([overlay, "upper", "run", "secrets", "genswarms-env"])
+
+      env_argv = production_env_argv(config)
+      refute Enum.any?(env_argv, &String.contains?(&1, "GENSWARMS_ALLOWED"))
+
+      # The production wrapper's own loader, run inside the sandbox.
+      src = File.read!(Path.join(:code.priv_dir(:genswarms), "szc-wrapper-fifo.sh"))
+      [loader] = Regex.run(~r/^ENV_FILE=.*?\nfi\n/ms, src)
+
+      {out, 0} =
+        System.cmd(
+          ctx.bwrap_bin,
+          @base_flags ++
+            ["--tmpfs", "/run", "--ro-bind", file, "/run/secrets/genswarms-env"] ++
+            env_argv ++
+            [System.find_executable("bash"), "-c", loader <> ~s(printf '%s' "$GENSWARMS_ALLOWED")]
+        )
+
+      assert out == value
     end
   end
 

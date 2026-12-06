@@ -3,6 +3,15 @@
 #
 # Usage: szc-wrapper-fifo.sh <agent_name> <subzeroclaw_path> [skills_dir]
 
+# extra_env from the swarm config: the bwrap backend writes it here
+# (NUL-separated NAME=VALUE) instead of the bwrap argv, which other sandboxes
+# can read through a bound /proc. Loaded before anything else, as --setenv was,
+# so the assignments below still win.
+ENV_FILE=/run/secrets/genswarms-env
+if [ -r "$ENV_FILE" ]; then
+    while IFS= read -r -d '' kv; do export "$kv"; done < "$ENV_FILE"
+fi
+
 AGENT_NAME="$1"
 SZC_PATH="${2:-subzeroclaw}"
 SKILLS_DIR="$3"

@@ -134,6 +134,7 @@ defmodule Genswarms.Backends.BwrapBackend do
       setup_dns_config(agent_dir)
       setup_harness_config(agent_dir, config)
       setup_api_key_secret(agent_dir, config)
+      setup_extra_env_file(agent_dir, config)
     end
 
     overlay_result =
@@ -503,6 +504,48 @@ defmodule Genswarms.Backends.BwrapBackend do
   end
 
   @doc false
+  # Keep `extra_env` out of the bwrap argv: /proc/<pid>/cmdline is world-readable,
+  # and with `proc_mount: :bind` every other sandbox sees the outer bwrap's argv.
+  # The values go to a private overlay file (NUL-separated NAME=VALUE) that the
+  # szc-wrapper exports before anything else, so precedence is unchanged.
+  # Names must be shell identifiers (the wrapper `export`s them); nil/false
+  # values are skipped as before. MUST run pre-mount (see the seed callback).
+  def setup_extra_env_file(overlay_dir, config) do
+    entries =
+      config
+      |> Map.get(:extra_env, %{})
+      |> Enum.flat_map(fn {key, value} ->
+        name = to_string(key)
+        value = if value, do: to_string(value)
+
+        cond do
+          is_nil(value) ->
+            []
+
+          not Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_]*\z/, name) or
+              String.contains?(value, <<0>>) ->
+            Logger.warning("bwrap: dropping extra_env entry #{inspect(name)} (bad name or NUL)")
+            []
+
+          true ->
+            [name, "=", value, <<0>>]
+        end
+      end)
+
+    if entries != [] do
+      dir = Path.join([overlay_dir, "upper", "run", "secrets"])
+      path = Path.join(dir, "genswarms-env")
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o700)
+      File.write!(path, "")
+      File.chmod!(path, 0o600)
+      File.write!(path, entries, [:binary])
+    end
+
+    :ok
+  end
+
+  @doc false
   # Chooses the resource-isolation wrapper for a sandbox and returns the
   # `{executable, argv, scope_name}` triple spawned via execvp. Two paths:
   #
@@ -534,8 +577,9 @@ defmodule Genswarms.Backends.BwrapBackend do
   # Builds the bwrap argument vector as a list of discrete argv entries.
   # Returns `[bwrap_path | args]`. Returning a list (rather than a joined
   # string) is what prevents OS command injection: untrusted values such as
-  # workspace paths, model names, and extra_env values each occupy exactly one
-  # argv slot and are passed to execvp verbatim, never interpreted by a shell.
+  # workspace paths and model names each occupy exactly one argv slot and are
+  # passed to execvp verbatim, never interpreted by a shell. extra_env is not
+  # in the argv at all (see setup_extra_env_file/2).
   def build_bwrap_args(
         sandbox_id,
         overlay_dir,
@@ -760,17 +804,8 @@ defmodule Genswarms.Backends.BwrapBackend do
          ])
       |> Enum.filter(&(&1 != nil))
 
-    # Extra environment variables from config (e.g., TARGET_DESCRIPTION)
-    extra_env = Map.get(config, :extra_env, %{})
-
-    extra_env_args =
-      Enum.flat_map(extra_env, fn {key, value} ->
-        if value do
-          ["--setenv", to_string(key), to_string(value)]
-        else
-          []
-        end
-      end)
+    # extra_env is NOT in the argv: it reaches the sandbox through the private
+    # file written by setup_extra_env_file/2 (argv is readable via /proc).
 
     cmd_args =
       [
@@ -799,7 +834,7 @@ defmodule Genswarms.Backends.BwrapBackend do
       end
 
     args ++
-      net_args ++ extra_bind_args ++ rest_args ++ curl_env_args ++ extra_env_args ++ cmd_args
+      net_args ++ extra_bind_args ++ rest_args ++ curl_env_args ++ cmd_args
   end
 
   defp build_env(name, config) do
