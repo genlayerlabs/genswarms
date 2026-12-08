@@ -176,7 +176,7 @@ defmodule Genswarms.Backends.Tmux.Runners.Bwrap do
            "--tmpfs",
            "/tmp",
            "--hostname",
-           sandbox_id,
+           sandbox_hostname(sandbox_id),
            "--new-session",
            "--die-with-parent",
            "--cap-drop",
@@ -187,6 +187,19 @@ defmodule Genswarms.Backends.Tmux.Runners.Bwrap do
          ] ++
          ["--", "/bin/sh", @runtime_env_launcher, launch.executable | launch.args]}
     end
+  end
+
+  # Linux sethostname(2) enforces HOST_NAME_MAX (64 bytes, 63-byte DNS label cap).
+  defp sandbox_hostname(sandbox_id) when byte_size(sandbox_id) <= 63, do: sandbox_id
+
+  defp sandbox_hostname(sandbox_id) do
+    hash =
+      :crypto.hash(:sha256, sandbox_id)
+      |> Base.encode16(case: :lower)
+      |> binary_part(0, 8)
+
+    prefix = sandbox_id |> binary_part(0, 54) |> String.trim_trailing("-")
+    "#{prefix}-#{hash}"
   end
 
   defp validate_network(network) when network in [:open, :none], do: :ok

@@ -757,7 +757,7 @@ defmodule Genswarms.Backends.BwrapBackend do
 
            # Hostname
            "--hostname",
-           sandbox_id,
+           sandbox_hostname(sandbox_id),
 
            # Die when parent dies (prevents orphan processes)
            "--die-with-parent",
@@ -1001,5 +1001,18 @@ defmodule Genswarms.Backends.BwrapBackend do
         # Not valid JSON, treat as raw output
         %{"type" => "output", "content" => line}
     end
+  end
+
+  # Linux sethostname(2) enforces HOST_NAME_MAX (64 bytes, 63-byte DNS label cap).
+  defp sandbox_hostname(sandbox_id) when byte_size(sandbox_id) <= 63, do: sandbox_id
+
+  defp sandbox_hostname(sandbox_id) do
+    hash =
+      :crypto.hash(:sha256, sandbox_id)
+      |> Base.encode16(case: :lower)
+      |> binary_part(0, 8)
+
+    prefix = sandbox_id |> binary_part(0, 54) |> String.trim_trailing("-")
+    "#{prefix}-#{hash}"
   end
 end
