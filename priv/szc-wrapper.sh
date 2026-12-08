@@ -6,6 +6,18 @@
 # This is a simpler alternative to the Elixir wrapper for environments
 # where Elixir might not be available.
 
+# extra_env from the swarm config: the bwrap backend writes it here
+# (NUL-separated NAME=VALUE) instead of the bwrap argv, which other sandboxes
+# can read through a bound /proc. Loaded before anything else, as --setenv was,
+# so the assignments below still win.
+ENV_FILE=/run/secrets/genswarms-env
+if [ -r "$ENV_FILE" ]; then
+    while IFS= read -r -d '' _genswarms_env_kv; do
+        export "$_genswarms_env_kv"
+    done < "$ENV_FILE" 2>/dev/null # never echo a value (e.g. a bad LC_ALL)
+    unset _genswarms_env_kv
+fi
+
 AGENT_NAME="$1"
 SZC_PATH="$2"
 SKILLS_DIR="$3"

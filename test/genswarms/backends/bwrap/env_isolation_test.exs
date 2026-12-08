@@ -50,7 +50,7 @@ defmodule Genswarms.Backends.Bwrap.EnvIsolationTest do
     end
   end
 
-  defp production_env_argv do
+  defp production_env_argv(config \\ %{extra_env: %{"GENSWARMS_ALLOWED" => "allowed-value"}}) do
     args =
       BwrapBackend.build_bwrap_args(
         "sentinel-agent",
@@ -58,7 +58,7 @@ defmodule Genswarms.Backends.Bwrap.EnvIsolationTest do
         nil,
         "/tmp/workspace",
         [:base],
-        %{extra_env: %{"GENSWARMS_ALLOWED" => "allowed-value"}},
+        config,
         ["--ro-bind", "/nix/store", "/nix/store"]
       )
 
@@ -110,7 +110,98 @@ defmodule Genswarms.Backends.Bwrap.EnvIsolationTest do
 
       assert inside =~ "PATH="
       assert inside =~ "HOME=/root"
-      assert inside =~ "GENSWARMS_ALLOWED=allowed-value"
+      # extra_env travels in a private file the wrapper loads, not in argv.
+      refute inside =~ "GENSWARMS_ALLOWED="
+    end
+  end
+
+  @tag :bwrap
+  test "extra_env reaches the sandboxed process via the env file, byte-exact", ctx do
+    if Map.get(ctx, :skip) do
+      IO.puts("Skipping: bwrap or user namespaces unavailable in this environment")
+    else
+      overlay =
+        Path.join(System.tmp_dir!(), "bwrap-envfile-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf!(overlay) end)
+
+      value = "x y; $(echo EVAL) `echo EVAL` 'q' \"d\" $HOME =z\nline2"
+      config = %{extra_env: %{"GENSWARMS_ALLOWED" => value}}
+      :ok = BwrapBackend.setup_extra_env_file(overlay, config)
+      file = Path.join([overlay, "upper", "run", "secrets", "genswarms-env"])
+
+      env_argv = production_env_argv(config)
+      refute Enum.any?(env_argv, &String.contains?(&1, "GENSWARMS_ALLOWED"))
+
+      # The production wrapper's own loader, run inside the sandbox.
+      src = File.read!(Path.join(:code.priv_dir(:genswarms), "szc-wrapper-fifo.sh"))
+      [loader] = Regex.run(~r/^ENV_FILE=.*?\nfi\n/ms, src)
+
+      {out, 0} =
+        System.cmd(
+          ctx.bwrap_bin,
+          @base_flags ++
+            ["--tmpfs", "/run", "--ro-bind", file, "/run/secrets/genswarms-env"] ++
+            env_argv ++
+            [System.find_executable("bash"), "-c", loader <> ~s(printf '%s' "$GENSWARMS_ALLOWED")]
+        )
+
+      assert out == value
+    end
+  end
+
+  @tag :bwrap
+  test "a read-only bind over /run cannot silently hide the env file", ctx do
+    if Map.get(ctx, :skip) do
+      IO.puts("Skipping: bwrap or user namespaces unavailable in this environment")
+    else
+      root = Path.join(System.tmp_dir!(), "bwrap-envrun-#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf!(root) end)
+      overlay = Path.join(root, "overlay")
+      value = "run-bind-value"
+      :ok = BwrapBackend.setup_extra_env_file(overlay, %{extra_env: %{"GS_RUN" => value}})
+      src = File.read!(Path.join(:code.priv_dir(:genswarms), "szc-wrapper-fifo.sh"))
+      [loader] = Regex.run(~r/^ENV_FILE=.*?\nfi\n/ms, src)
+
+      # A host /run that already has the mount point, and an empty one.
+      with_mountpoint = Path.join(root, "run-a")
+      File.mkdir_p!(Path.join(with_mountpoint, "secrets"))
+      File.touch!(Path.join([with_mountpoint, "secrets", "genswarms-env"]))
+      empty = Path.join(root, "run-b")
+      File.mkdir_p!(empty)
+
+      run = fn host_run ->
+        args =
+          BwrapBackend.build_bwrap_args(
+            "run-agent",
+            overlay,
+            nil,
+            "/tmp/workspace",
+            [:base],
+            %{extra_ro_binds: [{host_run, "/run"}]},
+            []
+          )
+
+        # The production extra bind followed by the production env-file bind.
+        idx = Enum.find_index(args, &(&1 == host_run))
+        binds = Enum.slice(args, idx - 1, 6)
+
+        System.cmd(
+          ctx.bwrap_bin,
+          @base_flags ++
+            binds ++
+            [System.find_executable("bash"), "-c", loader <> ~s(printf '%s' "$GS_RUN")],
+          stderr_to_stdout: true
+        )
+      end
+
+      # Lands on top of the extra bind.
+      assert {^value, 0} = run.(with_mountpoint)
+      # Cannot create the mount point inside the read-only bind: loud failure.
+      {out, status} = run.(empty)
+      assert status != 0
+      assert out =~ "Read-only file system"
+      refute out =~ value
     end
   end
 

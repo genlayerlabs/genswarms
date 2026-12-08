@@ -316,12 +316,62 @@ defmodule Genswarms.Backends.BwrapBackendTest do
       assert_flag_value(args, "SUBZEROCLAW_ENDPOINT", payload)
     end
 
-    test "malicious extra_env value stays a single literal argv element" do
-      payload = "value with spaces; reboot"
-      args = args_for(config: %{extra_env: %{"TARGET" => payload}})
+    test "extra_env never reaches the argv (it is readable via /proc/<pid>/cmdline)" do
+      payload = "tg:123456789:0"
+      args = args_for(config: %{extra_env: %{"PER_USER_ID" => payload}})
 
-      assert payload in args
-      assert_flag_value(args, "TARGET", payload)
+      refute Enum.any?(args, &String.contains?(&1, payload))
+      refute "PER_USER_ID" in args
+    end
+
+    test "re-binds the extra_env file after extra_ro_binds, value-free" do
+      overlay =
+        Path.join(System.tmp_dir!(), "bwrap-envbind-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf!(overlay) end)
+      File.mkdir_p!(overlay)
+      file = Path.join([overlay, "upper", "run", "secrets", "genswarms-env"])
+      payload = "tg:123456789:0"
+      config = %{extra_env: %{"PER_USER_ID" => payload}, extra_ro_binds: [{overlay, "/run"}]}
+
+      # No file yet (fake overlay dirs in the other tests): no bind.
+      refute file in args_for(overlay_dir: overlay, config: config)
+
+      :ok = BwrapBackend.setup_extra_env_file(overlay, config)
+      args = args_for(overlay_dir: overlay, config: config)
+
+      bind_idx = Enum.find_index(args, &(&1 == file))
+
+      assert Enum.slice(args, bind_idx - 1, 3) == [
+               "--ro-bind",
+               file,
+               "/run/secrets/genswarms-env"
+             ]
+
+      assert bind_idx > Enum.find_index(args, &(&1 == "/run"))
+      refute Enum.any?(args, &String.contains?(&1, payload))
+    end
+
+    test "re-binds the API key file after extra_ro_binds, value-free" do
+      overlay =
+        Path.join(System.tmp_dir!(), "bwrap-keybind-#{System.unique_integer([:positive])}")
+
+      on_exit(fn -> File.rm_rf!(overlay) end)
+      file = Path.join([overlay, "upper", "run", "secrets", "subzeroclaw-api-key"])
+      File.mkdir_p!(Path.dirname(file))
+      File.write!(file, "sk-test-not-a-key")
+      args = args_for(overlay_dir: overlay, config: %{extra_ro_binds: [{overlay, "/run"}]})
+
+      bind_idx = Enum.find_index(args, &(&1 == file))
+
+      assert Enum.slice(args, bind_idx - 1, 3) == [
+               "--ro-bind",
+               file,
+               "/run/secrets/subzeroclaw-api-key"
+             ]
+
+      assert bind_idx > Enum.find_index(args, &(&1 == "/run"))
+      refute Enum.any?(args, &String.contains?(&1, "sk-test-not-a-key"))
     end
 
     test "malicious sandbox_id (hostname) stays a single literal argv element" do
@@ -382,6 +432,76 @@ defmodule Genswarms.Backends.BwrapBackendTest do
       args = args_for([])
       refute "--unshare-net" in args
       refute "CURL_HOME" in args
+    end
+  end
+
+  describe "setup_extra_env_file/2" do
+    setup do
+      overlay = Path.join(System.tmp_dir!(), "bwrap-env-#{System.unique_integer([:positive])}")
+      on_exit(fn -> File.rm_rf!(overlay) end)
+
+      {:ok,
+       overlay: overlay, path: Path.join([overlay, "upper", "run", "secrets", "genswarms-env"])}
+    end
+
+    test "writes extra_env to a private NUL-separated file", %{overlay: overlay, path: path} do
+      env = %{
+        "A" => "x y; $(true)\nz",
+        "B" => 42,
+        "SKIP" => nil,
+        "bad-name" => "v",
+        "C" => "a\0b"
+      }
+
+      assert :ok = BwrapBackend.setup_extra_env_file(overlay, %{extra_env: env})
+
+      entries = path |> File.read!() |> String.split(<<0>>, trim: true) |> Enum.sort()
+      assert entries == ["A=x y; $(true)\nz", "B=42"]
+      assert Bitwise.band(File.stat!(path).mode, 0o777) == 0o600
+      assert Bitwise.band(File.stat!(Path.dirname(path)).mode, 0o777) == 0o700
+    end
+
+    test "drops bash-owned names and the loader's loop variable", %{overlay: overlay, path: path} do
+      env = %{"OPTIND" => "two words", "IFS" => "x", "_genswarms_env_kv" => "v", "kv" => "ok"}
+      assert :ok = BwrapBackend.setup_extra_env_file(overlay, %{extra_env: env})
+      assert File.read!(path) == "kv=ok\0"
+    end
+
+    test "writes nothing without extra_env", %{overlay: overlay, path: path} do
+      assert :ok = BwrapBackend.setup_extra_env_file(overlay, %{})
+      refute File.exists?(path)
+    end
+
+    # The wrappers' own loader, run against a file this module wrote: values
+    # come back byte-exact and nothing in them is evaluated.
+    for wrapper <- ["szc-wrapper-fifo.sh", "szc-wrapper.sh"] do
+      test "#{wrapper} exports the file's entries verbatim", %{overlay: overlay, path: path} do
+        src = File.read!(Path.join(:code.priv_dir(:genswarms), unquote(wrapper)))
+        [loader] = Regex.run(~r/^ENV_FILE=.*?\nfi\n/ms, src)
+        # Loaded before the wrapper's own assignments, so those still win (as with --setenv).
+        assert :binary.match(src, "ENV_FILE=") < :binary.match(src, ~s(AGENT_NAME="$1"))
+        marker = Path.join(overlay, "evaluated")
+        value = "x y; $(touch #{marker})\n`touch #{marker}` 'q' \"d\" =z"
+        :ok = BwrapBackend.setup_extra_env_file(overlay, %{extra_env: %{"GS_T" => value}})
+        loader = String.replace(loader, "/run/secrets/genswarms-env", path)
+
+        {out, 0} = System.cmd("bash", ["-c", loader <> ~s(printf '%s' "$GS_T")])
+        assert out == value
+        refute File.exists?(marker)
+      end
+
+      test "#{wrapper} loader keeps kv, prints nothing, leaks no loop var",
+           %{overlay: overlay, path: path} do
+        src = File.read!(Path.join(:code.priv_dir(:genswarms), unquote(wrapper)))
+        [loader] = Regex.run(~r/^ENV_FILE=.*?\nfi\n/ms, src)
+        env = %{"kv" => "hello", "OPTIND" => "two words", "LC_ALL" => "bad locale"}
+        :ok = BwrapBackend.setup_extra_env_file(overlay, %{extra_env: env})
+        loader = String.replace(loader, "/run/secrets/genswarms-env", path)
+        probe = ~s(printf '%s|%s|%s' "$kv" "${_genswarms_env_kv-unset}" "$OPTIND")
+
+        {out, 0} = System.cmd("bash", ["-c", loader <> probe], stderr_to_stdout: true)
+        assert out == "hello|unset|1"
+      end
     end
   end
 

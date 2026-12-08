@@ -134,6 +134,7 @@ defmodule Genswarms.Backends.BwrapBackend do
       setup_dns_config(agent_dir)
       setup_harness_config(agent_dir, config)
       setup_api_key_secret(agent_dir, config)
+      setup_extra_env_file(agent_dir, config)
     end
 
     overlay_result =
@@ -503,6 +504,65 @@ defmodule Genswarms.Backends.BwrapBackend do
   end
 
   @doc false
+  # Keep `extra_env` out of the bwrap argv: /proc/<pid>/cmdline is world-readable,
+  # and with `proc_mount: :bind` every other sandbox sees the outer bwrap's argv.
+  # The values go to a private overlay file (NUL-separated NAME=VALUE) that the
+  # szc-wrapper exports before anything else, so precedence is unchanged.
+  # Names must be shell identifiers (the wrapper `export`s them); nil/false
+  # values are skipped as before. MUST run pre-mount (see the seed callback).
+  #
+  # Bash owns some names: under --setenv it reset, ignored or made them read-only
+  # at startup, but the wrapper's `export` would crash (OPTIND="a b"), error, or
+  # change the wrapper itself (IFS, GLOBIGNORE). Measured on bash 5.2 and 5.3;
+  # they never reached the agent as given, so drop them. Plus the loader's own
+  # loop variable.
+  @bash_owned_env ~w(
+    BASH BASHOPTS BASHPID BASH_ALIASES BASH_ARGC BASH_ARGV BASH_ARGV0 BASH_CMDS
+    BASH_COMMAND BASH_EXECUTION_STRING BASH_LINENO BASH_MONOSECONDS BASH_SOURCE
+    BASH_SUBSHELL BASH_VERSINFO BASH_VERSION COMP_WORDBREAKS DIRSTACK
+    EPOCHREALTIME EPOCHSECONDS EUID FUNCNAME GLOBIGNORE GROUPS HISTCMD IFS LINENO
+    OLDPWD OPTERR OPTIND PIPESTATUS PPID PS1 PS2 PWD RANDOM SECONDS SHELLOPTS
+    SHLVL SRANDOM UID _ _genswarms_env_kv
+  )
+  def setup_extra_env_file(overlay_dir, config) do
+    entries =
+      config
+      |> Map.get(:extra_env, %{})
+      |> Enum.flat_map(fn {key, value} ->
+        name = to_string(key)
+        value = if value, do: to_string(value)
+
+        cond do
+          is_nil(value) ->
+            []
+
+          not Regex.match?(~r/\A[A-Za-z_][A-Za-z0-9_]*\z/, name) or
+            name in @bash_owned_env or String.contains?(value, <<0>>) ->
+            Logger.warning(
+              "bwrap: dropping extra_env entry #{inspect(name)} (bad or reserved name, or NUL)"
+            )
+
+            []
+
+          true ->
+            [name, "=", value, <<0>>]
+        end
+      end)
+
+    if entries != [] do
+      dir = Path.join([overlay_dir, "upper", "run", "secrets"])
+      path = Path.join(dir, "genswarms-env")
+      File.mkdir_p!(dir)
+      File.chmod!(dir, 0o700)
+      File.write!(path, "")
+      File.chmod!(path, 0o600)
+      File.write!(path, entries, [:binary])
+    end
+
+    :ok
+  end
+
+  @doc false
   # Chooses the resource-isolation wrapper for a sandbox and returns the
   # `{executable, argv, scope_name}` triple spawned via execvp. Two paths:
   #
@@ -534,8 +594,9 @@ defmodule Genswarms.Backends.BwrapBackend do
   # Builds the bwrap argument vector as a list of discrete argv entries.
   # Returns `[bwrap_path | args]`. Returning a list (rather than a joined
   # string) is what prevents OS command injection: untrusted values such as
-  # workspace paths, model names, and extra_env values each occupy exactly one
-  # argv slot and are passed to execvp verbatim, never interpreted by a shell.
+  # workspace paths and model names each occupy exactly one argv slot and are
+  # passed to execvp verbatim, never interpreted by a shell. extra_env is not
+  # in the argv at all (see setup_extra_env_file/2).
   def build_bwrap_args(
         sandbox_id,
         overlay_dir,
@@ -760,16 +821,15 @@ defmodule Genswarms.Backends.BwrapBackend do
          ])
       |> Enum.filter(&(&1 != nil))
 
-    # Extra environment variables from config (e.g., TARGET_DESCRIPTION)
-    extra_env = Map.get(config, :extra_env, %{})
-
-    extra_env_args =
-      Enum.flat_map(extra_env, fn {key, value} ->
-        if value do
-          ["--setenv", to_string(key), to_string(value)]
-        else
-          []
-        end
+    # extra_env is NOT in the argv: it reaches the sandbox through the private
+    # file written by setup_extra_env_file/2 (argv is readable via /proc).
+    # Re-bind that file and the API key file after extra_ro_binds so a bind
+    # over /run or /run/secrets cannot hide them: they land on top, or bwrap
+    # fails loudly. upper/ is the seed layer in both :cgroup and :rootless modes.
+    env_file_args =
+      Enum.flat_map(["genswarms-env", "subzeroclaw-api-key"], fn secret ->
+        file = Path.join([overlay_dir, "upper", "run", "secrets", secret])
+        if File.exists?(file), do: ["--ro-bind", file, "/run/secrets/" <> secret], else: []
       end)
 
     cmd_args =
@@ -799,7 +859,7 @@ defmodule Genswarms.Backends.BwrapBackend do
       end
 
     args ++
-      net_args ++ extra_bind_args ++ rest_args ++ curl_env_args ++ extra_env_args ++ cmd_args
+      net_args ++ extra_bind_args ++ env_file_args ++ rest_args ++ curl_env_args ++ cmd_args
   end
 
   defp build_env(name, config) do
